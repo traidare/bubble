@@ -19,7 +19,7 @@ bubble [OPTIONS] -- PROGRAM [ARGS...]
 - System paths like `/bin`, `/lib`, etc. (read-only)
 - Nix paths: `/nix`, `$NIX_PROFILES` (read-only)
 - HOME directory (use `-H` to isolate)
-- All environment variables (use `-e` to filter)
+- All environment variables (use `-e` to whitelist specific variables)
 
 ### Options
 
@@ -29,7 +29,7 @@ bubble [OPTIONS] -- PROGRAM [ARGS...]
 -H              Use isolated HOME at ~/.var/app/internal.bubble.PROGRAM
 -r PATH         Mount PATH read-only (repeatable)
 -w PATH         Mount PATH read-write (repeatable)
--e VAR          Set environment variable VAR (repeatable)
+-e VAR          Whitelist environment variable VAR (repeatable, prepends `--clearenv`)
 -v              Show debug information
 -h, --help      Show help message
 ```
@@ -46,7 +46,7 @@ bubble -n -- curl https://example.com
 bubble -H -r /path/to/data -- my-program
 
 # Clear environment and whitelist specific environment variables
-bubble --clearenv -e HOME -e USER -e PATH -- my-program
+bubble -e HOME -e USER -e PATH -- my-program
 ```
 
 ## Credits

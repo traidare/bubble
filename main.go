@@ -53,10 +53,10 @@ type Config struct {
 	verbose       bool
 	isolatedHome  bool
 	enableNetwork bool
+	whitelistEnv  bool
 	extraOptions  []ExtraOption
 }
 
-// TODO: if whitelisting a variable with `-e`, prepend `--clearenv` if not already provided
 func main() {
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
@@ -95,7 +95,6 @@ func (c *Config) Run() error {
 		}
 	}
 
-	// TODO: if `isolatedHome` is `true` AND CWD is $HOME then set `shareCwd` to `false`
 	homeDir := os.Getenv("HOME")
 	if c.isolatedHome {
 		isolatedPath := filepath.Join(homeDir, ".var", "app", "internal.bubble."+filepath.Base(c.command[0]))
@@ -114,14 +113,22 @@ func (c *Config) Run() error {
 		}
 	}
 
-	workDir := homeDir
 	if c.shareCwd {
-		if cwd, err := filepath.Abs("."); err == nil {
-			bwrapArgs = append(bwrapArgs, "--bind", cwd, cwd, "--chdir", workDir)
-			workDir = cwd
+		cwd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("could not get CWD: %w", err)
+		}
+
+		if c.isolatedHome && cwd == homeDir {
+			fmt.Fprintf(os.Stderr, "Not sharing CWD %q, since `-H` was enabled...\n", homeDir)
+		} else {
+			bwrapArgs = append(bwrapArgs, "--bind", cwd, cwd, "--chdir", cwd)
 		}
 	}
-	bwrapArgs = append(bwrapArgs, "--dir", homeDir) // FIXME: Is this necessary?
+
+	if c.whitelistEnv {
+		bwrapArgs = append(bwrapArgs, "--clearenv")
+	}
 
 	// Process extra options in the order they were given
 	for _, opt := range c.extraOptions {
@@ -187,6 +194,7 @@ func (c *Config) parseArgs(args []string) error {
 		case "-e":
 			envVar := popArg(&args)
 			c.extraOptions = append(c.extraOptions, envOption{envVar})
+			c.whitelistEnv = true
 		default:
 			if strings.HasPrefix(arg, "-") {
 				var bwrapValues []string
