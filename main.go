@@ -113,19 +113,6 @@ func (c *Config) Run() error {
 		}
 	}
 
-	if c.shareCwd {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return fmt.Errorf("could not get CWD: %w", err)
-		}
-
-		if c.isolatedHome && cwd == homeDir {
-			fmt.Fprintf(os.Stderr, "Not sharing CWD %q, since `-H` was enabled...\n", homeDir)
-		} else {
-			bwrapArgs = append(bwrapArgs, "--bind", cwd, cwd, "--chdir", cwd)
-		}
-	}
-
 	if c.whitelistEnv {
 		bwrapArgs = append(bwrapArgs, "--clearenv")
 	}
@@ -133,6 +120,19 @@ func (c *Config) Run() error {
 	// Process extra options in the order they were given
 	for _, opt := range c.extraOptions {
 		opt.apply(&bwrapArgs)
+	}
+
+	if c.shareCwd {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("could not get CWD: %w", err)
+		}
+
+		if c.isolatedHome && cwd == homeDir {
+			fmt.Fprintf(os.Stderr, "Not sharing CWD %q, since `isolatedHome` was enabled...\n", homeDir)
+		} else {
+			bwrapArgs = append(bwrapArgs, "--bind", cwd, cwd, "--chdir", cwd)
+		}
 	}
 
 	// Add command to sandbox
