@@ -131,7 +131,11 @@ func (c *Config) Run() error {
 		if c.isolatedHome && cwd == homeDir {
 			fmt.Fprintf(os.Stderr, "Not sharing CWD %q, since `isolatedHome` was enabled...\n", homeDir)
 		} else {
-			bwrapArgs = append(bwrapArgs, "--bind", cwd, cwd, "--chdir", cwd)
+			cwdArgs, err := cwdBindArgs(cwd)
+			if err != nil {
+				return fmt.Errorf("could not bind CWD: %w", err)
+			}
+			bwrapArgs = append(bwrapArgs, cwdArgs...)
 		}
 	}
 
@@ -298,4 +302,15 @@ func symlinkBindArgs(path, bindFlag string) []string {
 		}
 		current = target
 	}
+}
+
+// cwdBindArgs returns bwrap arguments to share the CWD read-write.
+// Symlinks in the path are resolved so that bwrap always operates on real
+// directories — bwrap cannot create mount points through symlink components.
+func cwdBindArgs(cwd string) ([]string, error) {
+	realCwd, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"--bind", realCwd, realCwd, "--chdir", realCwd}, nil
 }
