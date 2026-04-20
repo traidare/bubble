@@ -35,7 +35,7 @@ var (
 	systemPaths = []string{
 		"/bin", "/usr/bin",
 		"/lib", "/lib64", "/usr/lib", "/usr/lib64",
-		"/etc/group", "/etc/passwd",
+		"/etc/group", "/etc/passwd", "/etc/fonts",
 		"/nix", "/etc/nix", "/etc/static/nix",
 	}
 
