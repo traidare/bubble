@@ -108,6 +108,92 @@ func TestSymlinkBindArgs_NotASymlink(t *testing.T) {
 	}
 }
 
+func TestParseArgs_IsolatedHomeDefault(t *testing.T) {
+	var config Config
+	if err := config.parseArgs([]string{"-H", "--", "app"}); err != nil {
+		t.Fatalf("parseArgs returned error: %v", err)
+	}
+
+	if !config.isolatedHome {
+		t.Fatal("parseArgs did not enable isolated home")
+	}
+	if config.isolatedHomePath != "" {
+		t.Errorf("isolatedPath should be empty for default home, got %q", config.isolatedHomePath)
+	}
+	if !reflect.DeepEqual(config.command, []string{"app"}) {
+		t.Errorf("command\n got: %v\nwant: %v", config.command, []string{"app"})
+	}
+}
+
+func TestParseArgs_IsolatedHomeCustomPath(t *testing.T) {
+	var config Config
+	if err := config.parseArgs([]string{"-H", "/tmp/shared-home", "--", "app"}); err != nil {
+		t.Fatalf("parseArgs returned error: %v", err)
+	}
+
+	if !config.isolatedHome {
+		t.Fatal("parseArgs did not enable isolated home")
+	}
+	if config.isolatedHomePath != "/tmp/shared-home" {
+		t.Errorf("isolatedPath = %q, want /tmp/shared-home", config.isolatedHomePath)
+	}
+	if !reflect.DeepEqual(config.command, []string{"app"}) {
+		t.Errorf("command\n got: %v\nwant: %v", config.command, []string{"app"})
+	}
+}
+
+func TestParseArgs_IsolatedHomeCustomRelativePathWithSeparator(t *testing.T) {
+	var config Config
+	if err := config.parseArgs([]string{"-H", "shared-home", "--", "app"}); err != nil {
+		t.Fatalf("parseArgs returned error: %v", err)
+	}
+
+	if config.isolatedHomePath != "shared-home" {
+		t.Errorf("isolatedPath = %q, want shared-home", config.isolatedHomePath)
+	}
+	if !reflect.DeepEqual(config.command, []string{"app"}) {
+		t.Errorf("command\n got: %v\nwant: %v", config.command, []string{"app"})
+	}
+}
+
+func TestParseArgs_IsolatedHomeCommandWithoutSeparator(t *testing.T) {
+	var config Config
+	if err := config.parseArgs([]string{"-H", "app", "--yolo"}); err != nil {
+		t.Fatalf("parseArgs returned error: %v", err)
+	}
+
+	if config.isolatedHomePath != "" {
+		t.Errorf("isolatedPath should be empty for command token, got %q", config.isolatedHomePath)
+	}
+	if !reflect.DeepEqual(config.command, []string{"app", "--yolo"}) {
+		t.Errorf("command\n got: %v\nwant: %v", config.command, []string{"app", "--yolo"})
+	}
+}
+
+func TestIsolatedHomePathDefault(t *testing.T) {
+	got, err := isolatedHomePath("/home/user", "/nix/store/hash-app/bin/app", "")
+	if err != nil {
+		t.Fatalf("isolatedHomePath returned error: %v", err)
+	}
+
+	want := "/home/user/.var/app/internal.bubble.app"
+	if got != want {
+		t.Errorf("isolatedHomePath() = %q, want %q", got, want)
+	}
+}
+
+func TestIsolatedHomePathCustomExpandsTilde(t *testing.T) {
+	got, err := isolatedHomePath("/home/user", "app", "~/shared-home")
+	if err != nil {
+		t.Fatalf("isolatedHomePath returned error: %v", err)
+	}
+
+	want := "/home/user/shared-home"
+	if got != want {
+		t.Errorf("isolatedHomePath() = %q, want %q", got, want)
+	}
+}
+
 func TestMirrorHostPath(t *testing.T) {
 	base := t.TempDir()
 	target := filepath.Join(base, "target")

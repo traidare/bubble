@@ -26,7 +26,7 @@ bubble [OPTIONS] -- PROGRAM [ARGS...]
 ```
 -n              Allow network access
 -p              Do not share current working directory
--H              Use isolated HOME at ~/.var/app/internal.bubble.PROGRAM
+-H [PATH]       Use isolated HOME at PATH (default: ~/.var/app/internal.bubble.PROGRAM)
 -r PATH         Mount PATH read-only (repeatable)
 -w PATH         Mount PATH read-write (repeatable)
 -e VAR          Whitelist environment variable VAR (repeatable, prepends `--clearenv`)
@@ -44,6 +44,10 @@ bubble -n -- curl https://example.com
 
 # Run with isolated HOME and read-only access to a directory
 bubble -H -r /path/to/data -- my-program
+
+# Run multiple commands with the same isolated HOME
+bubble -H ~/.var/app/internal.bubble.tools -- tool-a
+bubble -H ~/.var/app/internal.bubble.tools -- tool-b
 
 # Clear environment and whitelist specific environment variables
 bubble -e HOME -e USER -e PATH -- my-program

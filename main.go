@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -14,7 +15,7 @@ const usage = `Usage: bubble [OPTIONS] -- PROGRAM [ARGS...]
 Options:
 -n              Allow network access
 -p              Do not share current working directory
--H              Use isolated HOME at ~/.var/app/internal.bubble.PROGRAM
+-H [PATH]       Use isolated HOME at PATH (default: ~/.var/app/internal.bubble.PROGRAM)
 -r PATH         Mount PATH read-only (repeatable)
 -w PATH         Mount PATH read-write (repeatable)
 -e VAR          Set environment variable VAR from current environment (repeatable)
@@ -48,13 +49,14 @@ var (
 )
 
 type Config struct {
-	command       []string
-	shareCwd      bool
-	verbose       bool
-	isolatedHome  bool
-	enableNetwork bool
-	whitelistEnv  bool
-	extraOptions  []ExtraOption
+	command          []string
+	shareCwd         bool
+	verbose          bool
+	isolatedHome     bool
+	isolatedHomePath string
+	enableNetwork    bool
+	whitelistEnv     bool
+	extraOptions     []ExtraOption
 }
 
 func main() {
@@ -97,7 +99,10 @@ func (c *Config) Run() error {
 
 	homeDir := os.Getenv("HOME")
 	if c.isolatedHome {
-		isolatedPath := filepath.Join(homeDir, ".var", "app", "internal.bubble."+filepath.Base(c.command[0]))
+		isolatedPath, err := isolatedHomePath(homeDir, c.command[0], c.isolatedHomePath)
+		if err != nil {
+			return fmt.Errorf("failed to resolve isolated home: %w", err)
+		}
 		if err := os.MkdirAll(isolatedPath, 0o755); err != nil {
 			return fmt.Errorf("failed to create isolated home: %w", err)
 		}
@@ -183,6 +188,9 @@ func (c *Config) parseArgs(args []string) error {
 			c.shareCwd = false
 		case "-H":
 			c.isolatedHome = true
+			if shouldConsumeHomePath(args) {
+				c.isolatedHomePath = popArg(&args)
+			}
 		case "-r":
 			path := popArg(&args)
 			if err := validatePath(path); err != nil {
@@ -218,6 +226,40 @@ func (c *Config) parseArgs(args []string) error {
 	}
 
 	return ErrMissingCommand
+}
+
+func shouldConsumeHomePath(args []string) bool {
+	if len(args) == 0 || args[0] == "--" || strings.HasPrefix(args[0], "-") {
+		return false
+	}
+	return isPathArgument(args[0]) || slices.Contains(args[1:], "--")
+}
+
+func isPathArgument(arg string) bool {
+	return arg == "." ||
+		arg == ".." ||
+		strings.HasPrefix(arg, "/") ||
+		strings.HasPrefix(arg, "./") ||
+		strings.HasPrefix(arg, "../") ||
+		strings.HasPrefix(arg, "~/") ||
+		strings.Contains(arg, string(filepath.Separator))
+}
+
+func isolatedHomePath(homeDir, commandPath, customPath string) (string, error) {
+	if customPath == "" {
+		return filepath.Join(homeDir, ".var", "app", "internal.bubble."+filepath.Base(commandPath)), nil
+	}
+	return filepath.Abs(expandHomePath(customPath, homeDir))
+}
+
+func expandHomePath(path, homeDir string) string {
+	if path == "~" {
+		return homeDir
+	}
+	if after, ok := strings.CutPrefix(path, "~/"); ok {
+		return filepath.Join(homeDir, after)
+	}
+	return path
 }
 
 func validatePath(path string) error {
