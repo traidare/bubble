@@ -11,10 +11,12 @@ bubble [OPTIONS] -- PROGRAM [ARGS...]
 ### Default Behavior
 
 **BLOCKED by default:**
+
 - Network access (use `-n` to allow)
 - Filesystem access except paths listed below
 
 **ALLOWED by default:**
+
 - Current working directory (read-write)
 - System paths like `/bin`, `/lib`, etc. (read-only)
 - Nix paths: `/nix`, `$NIX_PROFILES` (read-only)
@@ -24,14 +26,16 @@ bubble [OPTIONS] -- PROGRAM [ARGS...]
 ### Options
 
 ```
--n              Allow network access
--p              Do not share current working directory
--H [PATH]       Use isolated HOME at PATH (default: ~/.var/app/internal.bubble.PROGRAM)
--r PATH         Mount PATH read-only (repeatable)
--w PATH         Mount PATH read-write (repeatable)
--e VAR          Whitelist environment variable VAR (repeatable, prepends `--clearenv`)
--v              Show debug information
--h, --help      Show help message
+-n                  Allow network access
+-p                  Do not share current working directory
+-H                  Use an isolated HOME
+--id ID             Name isolated directories (default: PROGRAM)
+-R, --xdg-runtime   Use a private XDG_RUNTIME_DIR
+-r PATH             Mount PATH read-only (repeatable)
+-w PATH             Mount PATH read-write (repeatable)
+-e VAR              Whitelist environment variable VAR (repeatable, prepends `--clearenv`)
+-v                  Show debug information
+-h, --help          Show help message
 ```
 
 Any unrecognized option (before `--`) is passed directly to bwrap.
@@ -46,13 +50,9 @@ bubble -n -- curl https://example.com
 bubble -H -r /path/to/data -- my-program
 
 # Run multiple commands with the same isolated HOME
-bubble -H ~/.var/app/internal.bubble.tools -- tool-a
-bubble -H ~/.var/app/internal.bubble.tools -- tool-b
+bubble --id tools -H -- tool-a
+bubble --id tools -H -- tool-b
 
 # Clear environment and whitelist specific environment variables
 bubble -e HOME -e USER -e PATH -- my-program
 ```
-
-## Credits
-
-Inspired by [Nixwrap](https://github.com/rti/nixwrap)

@@ -6,8 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
+	"regexp"
 	"strings"
+	"syscall"
 )
 
 const usage = `Usage: bubble [OPTIONS] -- PROGRAM [ARGS...]
@@ -15,7 +16,10 @@ const usage = `Usage: bubble [OPTIONS] -- PROGRAM [ARGS...]
 Options:
 -n              Allow network access
 -p              Do not share current working directory
--H [PATH]       Use isolated HOME at PATH (default: ~/.var/app/internal.bubble.PROGRAM)
+-H              Use an isolated HOME
+--id ID     	Name isolated directories (default: PROGRAM)
+-R, --xdg-runtime
+                Use a private XDG_RUNTIME_DIR
 -r PATH         Mount PATH read-only (repeatable)
 -w PATH         Mount PATH read-write (repeatable)
 -e VAR          Set environment variable VAR from current environment (repeatable)
@@ -49,14 +53,15 @@ var (
 )
 
 type Config struct {
-	command          []string
-	shareCwd         bool
-	verbose          bool
-	isolatedHome     bool
-	isolatedHomePath string
-	enableNetwork    bool
-	whitelistEnv     bool
-	extraOptions     []ExtraOption
+	command           []string
+	shareCwd          bool
+	verbose           bool
+	isolatedHome      bool
+	sandboxID         string
+	enableNetwork     bool
+	privateRuntimeDir bool
+	whitelistEnv      bool
+	extraOptions      []ExtraOption
 }
 
 func main() {
@@ -81,6 +86,31 @@ func main() {
 }
 
 func (c *Config) Run() error {
+	bwrapArgs, err := c.bwrapArgs()
+	if err != nil {
+		return err
+	}
+
+	args := append(bwrapArgs, c.command...)
+	cmd := exec.Command("bwrap", args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+
+	if c.verbose {
+		fmt.Fprintf(os.Stderr, "[sandbox] bwrap %s\n", strings.Join(args, " "))
+	}
+
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Config) bwrapArgs() ([]string, error) {
+	sandboxID, err := c.resolvedSandboxID()
+	if err != nil {
+		return nil, err
+	}
+
 	bwrapArgs := append([]string{}, baseArgs...)
 
 	for _, path := range systemPaths {
@@ -99,12 +129,12 @@ func (c *Config) Run() error {
 
 	homeDir := os.Getenv("HOME")
 	if c.isolatedHome {
-		isolatedPath, err := isolatedHomePath(homeDir, c.command[0], c.isolatedHomePath)
+		isolatedPath, err := isolatedHomePath(homeDir, sandboxID)
 		if err != nil {
-			return fmt.Errorf("failed to resolve isolated home: %w", err)
+			return nil, fmt.Errorf("failed to resolve isolated home: %w", err)
 		}
 		if err := os.MkdirAll(isolatedPath, 0o755); err != nil {
-			return fmt.Errorf("failed to create isolated home: %w", err)
+			return nil, fmt.Errorf("failed to create isolated home: %w", err)
 		}
 		bwrapArgs = append(bwrapArgs, "--bind", isolatedPath, homeDir)
 	}
@@ -127,10 +157,27 @@ func (c *Config) Run() error {
 		opt.apply(&bwrapArgs)
 	}
 
+	if c.isolatedHome || c.privateRuntimeDir {
+		bwrapArgs = append(bwrapArgs, "--setenv", "BUBBLE_ID", sandboxID)
+	}
+
+	if c.privateRuntimeDir {
+		runtimeDir, err := preparePrivateRuntimeDir(sandboxID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to prepare private runtime: %w", err)
+		}
+		bwrapArgs = append(
+			bwrapArgs,
+			"--bind", runtimeDir, runtimeDir,
+			"--setenv", "XDG_RUNTIME_DIR", runtimeDir,
+			"--setenv", "BUBBLE_RUNTIME_DIR", runtimeDir,
+		)
+	}
+
 	if c.shareCwd {
 		cwd, err := os.Getwd()
 		if err != nil {
-			return fmt.Errorf("could not get CWD: %w", err)
+			return nil, fmt.Errorf("could not get CWD: %w", err)
 		}
 
 		if c.isolatedHome && cwd == homeDir {
@@ -138,35 +185,24 @@ func (c *Config) Run() error {
 		} else {
 			cwdArgs, err := cwdBindArgs(cwd)
 			if err != nil {
-				return fmt.Errorf("could not bind CWD: %w", err)
+				return nil, fmt.Errorf("could not bind CWD: %w", err)
 			}
 			bwrapArgs = append(bwrapArgs, cwdArgs...)
 		}
 	}
-
-	// Add command to sandbox
-	args := append(bwrapArgs, c.command...)
-
-	cmd := exec.Command("bwrap", args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-
-	if c.verbose {
-		fmt.Fprintf(os.Stderr, "[sandbox] bwrap %s\n", strings.Join(args, " "))
-	}
-
-	if err := cmd.Run(); err != nil {
-		return err
-	}
-	return nil
+	return bwrapArgs, nil
 }
 
 var ErrMissingCommand = errors.New("no command specified")
 
 func (c *Config) parseArgs(args []string) error {
-	popArg := func(args *[]string) string {
+	popArg := func(flag string, args *[]string) (string, error) {
+		if len(*args) == 0 || (*args)[0] == "--" {
+			return "", fmt.Errorf("%s requires a value", flag)
+		}
 		val := (*args)[0]
 		*args = (*args)[1:]
-		return val
+		return val, nil
 	}
 
 	for len(args) > 0 {
@@ -188,23 +224,40 @@ func (c *Config) parseArgs(args []string) error {
 			c.shareCwd = false
 		case "-H":
 			c.isolatedHome = true
-			if shouldConsumeHomePath(args) {
-				c.isolatedHomePath = popArg(&args)
+		case "--id":
+			id, err := popArg(arg, &args)
+			if err != nil {
+				return err
 			}
+			if err := validateSandboxID(id); err != nil {
+				return err
+			}
+			c.sandboxID = id
+		case "-R", "--xdg-runtime":
+			c.privateRuntimeDir = true
 		case "-r":
-			path := popArg(&args)
+			path, err := popArg(arg, &args)
+			if err != nil {
+				return err
+			}
 			if err := validatePath(path); err != nil {
 				return err
 			}
 			c.extraOptions = append(c.extraOptions, pathROOption{path})
 		case "-w":
-			path := popArg(&args)
+			path, err := popArg(arg, &args)
+			if err != nil {
+				return err
+			}
 			if err := validatePath(path); err != nil {
 				return err
 			}
 			c.extraOptions = append(c.extraOptions, pathRWOption{path})
 		case "-e":
-			envVar := popArg(&args)
+			envVar, err := popArg(arg, &args)
+			if err != nil {
+				return err
+			}
 			c.extraOptions = append(c.extraOptions, envOption{envVar})
 			c.whitelistEnv = true
 		default:
@@ -228,38 +281,150 @@ func (c *Config) parseArgs(args []string) error {
 	return ErrMissingCommand
 }
 
-func shouldConsumeHomePath(args []string) bool {
-	if len(args) == 0 || args[0] == "--" || strings.HasPrefix(args[0], "-") {
-		return false
+var sandboxIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func validateSandboxID(id string) error {
+	if !sandboxIDPattern.MatchString(id) {
+		return fmt.Errorf(
+			"invalid sandbox ID %q: expected [A-Za-z0-9][A-Za-z0-9._-]*",
+			id,
+		)
 	}
-	return isPathArgument(args[0]) || slices.Contains(args[1:], "--")
+	return nil
 }
 
-func isPathArgument(arg string) bool {
-	return arg == "." ||
-		arg == ".." ||
-		strings.HasPrefix(arg, "/") ||
-		strings.HasPrefix(arg, "./") ||
-		strings.HasPrefix(arg, "../") ||
-		strings.HasPrefix(arg, "~/") ||
-		strings.Contains(arg, string(filepath.Separator))
+func normalizeSandboxID(commandPath string) string {
+	base := filepath.Base(commandPath)
+	var normalized strings.Builder
+
+	for _, char := range base {
+		switch {
+		case char >= 'a' && char <= 'z',
+			char >= 'A' && char <= 'Z',
+			char >= '0' && char <= '9',
+			char == '.', char == '_', char == '-':
+			normalized.WriteRune(char)
+		default:
+			normalized.WriteByte('-')
+		}
+	}
+
+	id := strings.TrimLeft(normalized.String(), "._-")
+	if id == "" {
+		return "sandbox"
+	}
+	return id
 }
 
-func isolatedHomePath(homeDir, commandPath, customPath string) (string, error) {
-	if customPath == "" {
-		return filepath.Join(homeDir, ".var", "app", "internal.bubble."+filepath.Base(commandPath)), nil
+func (c *Config) resolvedSandboxID() (string, error) {
+	if !c.isolatedHome && !c.privateRuntimeDir {
+		return "", nil
 	}
-	return filepath.Abs(expandHomePath(customPath, homeDir))
+	if c.sandboxID != "" {
+		if err := validateSandboxID(c.sandboxID); err != nil {
+			return "", err
+		}
+		return c.sandboxID, nil
+	}
+	if len(c.command) == 0 {
+		return "", ErrMissingCommand
+	}
+	return normalizeSandboxID(c.command[0]), nil
 }
 
-func expandHomePath(path, homeDir string) string {
-	if path == "~" {
-		return homeDir
+func isolatedHomePath(homeDir, sandboxID string) (string, error) {
+	if homeDir == "" {
+		return "", errors.New("HOME is not set")
 	}
-	if after, ok := strings.CutPrefix(path, "~/"); ok {
-		return filepath.Join(homeDir, after)
+	if !filepath.IsAbs(homeDir) {
+		return "", fmt.Errorf("HOME must be absolute, got %q", homeDir)
 	}
-	return path
+	return filepath.Join(homeDir, ".var", "app", "internal.bubble."+sandboxID), nil
+}
+
+func runtimeRoot() string {
+	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
+		return runtimeDir
+	}
+	return fmt.Sprintf("/run/user/%d", os.Getuid())
+}
+
+func preparePrivateRuntimeDir(sandboxID string) (string, error) {
+	root := runtimeRoot()
+	if err := validateSecureRuntimeDir(root); err != nil {
+		return "", fmt.Errorf("invalid runtime root %q: %w", root, err)
+	}
+
+	bubbleDir := filepath.Join(root, "bubble")
+	if err := ensureSecureRuntimeDir(bubbleDir); err != nil {
+		return "", err
+	}
+
+	sandboxDir := filepath.Join(bubbleDir, sandboxID)
+	if err := ensureSecureRuntimeDir(sandboxDir); err != nil {
+		return "", err
+	}
+	return sandboxDir, nil
+}
+
+func ensureSecureRuntimeDir(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			return fmt.Errorf("create runtime directory %q: %w", path, err)
+		}
+		info, err = os.Lstat(path)
+		if err != nil {
+			return fmt.Errorf("inspect created runtime directory %q: %w", path, err)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("inspect runtime directory %q: %w", path, err)
+	}
+	return validateSecureRuntimeDirInfo(path, info)
+}
+
+func validateSecureRuntimeDir(path string) error {
+	if !filepath.IsAbs(path) {
+		return errors.New("path must be absolute")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	return validateSecureRuntimeDirInfo(path, info)
+}
+
+func validateSecureRuntimeDirInfo(path string, info os.FileInfo) error {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("path must not be a symlink")
+	}
+	if !info.IsDir() {
+		return errors.New("path is not a directory")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("permissions must not grant group or other access (mode %04o)", info.Mode().Perm())
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errors.New("could not determine directory owner")
+	}
+	if int(stat.Uid) != os.Getuid() {
+		return fmt.Errorf("directory is owned by uid %d, expected %d", stat.Uid, os.Getuid())
+	}
+	probe, err := os.CreateTemp(path, ".bubble-write-test-*")
+	if err != nil {
+		return fmt.Errorf("directory is not writable: %w", err)
+	}
+	probePath := probe.Name()
+	if err := probe.Close(); err != nil {
+		os.Remove(probePath)
+		return fmt.Errorf("close runtime directory write test: %w", err)
+	}
+	if err := os.Remove(probePath); err != nil {
+		return fmt.Errorf("remove runtime directory write test: %w", err)
+	}
+	return nil
 }
 
 func validatePath(path string) error {

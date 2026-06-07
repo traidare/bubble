@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -117,15 +118,12 @@ func TestParseArgs_IsolatedHomeDefault(t *testing.T) {
 	if !config.isolatedHome {
 		t.Fatal("parseArgs did not enable isolated home")
 	}
-	if config.isolatedHomePath != "" {
-		t.Errorf("isolatedPath should be empty for default home, got %q", config.isolatedHomePath)
-	}
 	if !reflect.DeepEqual(config.command, []string{"app"}) {
 		t.Errorf("command\n got: %v\nwant: %v", config.command, []string{"app"})
 	}
 }
 
-func TestParseArgs_IsolatedHomeCustomPath(t *testing.T) {
+func TestParseArgs_IsolatedHomeDoesNotConsumePath(t *testing.T) {
 	var config Config
 	if err := config.parseArgs([]string{"-H", "/tmp/shared-home", "--", "app"}); err != nil {
 		t.Fatalf("parseArgs returned error: %v", err)
@@ -134,64 +132,225 @@ func TestParseArgs_IsolatedHomeCustomPath(t *testing.T) {
 	if !config.isolatedHome {
 		t.Fatal("parseArgs did not enable isolated home")
 	}
-	if config.isolatedHomePath != "/tmp/shared-home" {
-		t.Errorf("isolatedPath = %q, want /tmp/shared-home", config.isolatedHomePath)
+	if !reflect.DeepEqual(config.command, []string{"/tmp/shared-home", "--", "app"}) {
+		t.Errorf(
+			"command\n got: %v\nwant: %v",
+			config.command,
+			[]string{"/tmp/shared-home", "--", "app"},
+		)
+	}
+}
+
+func TestParseArgsNamedIsolation(t *testing.T) {
+	var config Config
+	if err := config.parseArgs([]string{
+		"--id", "tools",
+		"-H",
+		"--xdg-runtime",
+		"--",
+		"app",
+	}); err != nil {
+		t.Fatalf("parseArgs returned error: %v", err)
+	}
+
+	if config.sandboxID != "tools" {
+		t.Errorf("sandboxID = %q, want tools", config.sandboxID)
+	}
+	if !config.isolatedHome {
+		t.Fatal("parseArgs did not enable isolated home")
+	}
+	if !config.privateRuntimeDir {
+		t.Fatal("parseArgs did not enable private runtime")
 	}
 	if !reflect.DeepEqual(config.command, []string{"app"}) {
 		t.Errorf("command\n got: %v\nwant: %v", config.command, []string{"app"})
 	}
 }
 
-func TestParseArgs_IsolatedHomeCustomRelativePathWithSeparator(t *testing.T) {
+func TestParseArgsNamedIsolationShortOptions(t *testing.T) {
 	var config Config
-	if err := config.parseArgs([]string{"-H", "shared-home", "--", "app"}); err != nil {
+	if err := config.parseArgs([]string{"--id", "tools", "-R", "app"}); err != nil {
 		t.Fatalf("parseArgs returned error: %v", err)
 	}
 
-	if config.isolatedHomePath != "shared-home" {
-		t.Errorf("isolatedPath = %q, want shared-home", config.isolatedHomePath)
+	if config.sandboxID != "tools" {
+		t.Errorf("sandboxID = %q, want tools", config.sandboxID)
 	}
-	if !reflect.DeepEqual(config.command, []string{"app"}) {
-		t.Errorf("command\n got: %v\nwant: %v", config.command, []string{"app"})
-	}
-}
-
-func TestParseArgs_IsolatedHomeCommandWithoutSeparator(t *testing.T) {
-	var config Config
-	if err := config.parseArgs([]string{"-H", "app", "--yolo"}); err != nil {
-		t.Fatalf("parseArgs returned error: %v", err)
-	}
-
-	if config.isolatedHomePath != "" {
-		t.Errorf("isolatedPath should be empty for command token, got %q", config.isolatedHomePath)
-	}
-	if !reflect.DeepEqual(config.command, []string{"app", "--yolo"}) {
-		t.Errorf("command\n got: %v\nwant: %v", config.command, []string{"app", "--yolo"})
+	if !config.privateRuntimeDir {
+		t.Fatal("parseArgs did not enable private runtime")
 	}
 }
 
-func TestIsolatedHomePathDefault(t *testing.T) {
-	got, err := isolatedHomePath("/home/user", "/nix/store/hash-app/bin/app", "")
+func TestParseArgsRejectsMissingValues(t *testing.T) {
+	for _, args := range [][]string{
+		{"--id"},
+		{"--id", "--"},
+		{"-r"},
+		{"-w"},
+		{"-e"},
+	} {
+		var config Config
+		if err := config.parseArgs(args); err == nil {
+			t.Errorf("parseArgs(%v) should fail", args)
+		}
+	}
+}
+
+func TestValidateSandboxID(t *testing.T) {
+	for _, id := range []string{"tools", "codex-2", "dev.test", "A_1"} {
+		if err := validateSandboxID(id); err != nil {
+			t.Errorf("validateSandboxID(%q) returned error: %v", id, err)
+		}
+	}
+
+	for _, id := range []string{"", ".hidden", "-leading", "has/slash", "has space"} {
+		if err := validateSandboxID(id); err == nil {
+			t.Errorf("validateSandboxID(%q) should fail", id)
+		}
+	}
+}
+
+func TestNormalizeSandboxID(t *testing.T) {
+	tests := map[string]string{
+		"/nix/store/hash-app/bin/codex": "codex",
+		"agent tool":                    "agent-tool",
+		"...":                           "sandbox",
+		"_hidden":                       "hidden",
+	}
+
+	for command, want := range tests {
+		if got := normalizeSandboxID(command); got != want {
+			t.Errorf("normalizeSandboxID(%q) = %q, want %q", command, got, want)
+		}
+	}
+}
+
+func TestResolvedSandboxID(t *testing.T) {
+	explicit := Config{
+		command:           []string{"codex"},
+		sandboxID:         "tools",
+		privateRuntimeDir: true,
+	}
+	got, err := explicit.resolvedSandboxID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "tools" {
+		t.Errorf("resolvedSandboxID() = %q, want tools", got)
+	}
+
+	implicit := Config{
+		command:      []string{"/nix/store/hash-app/bin/codex"},
+		isolatedHome: true,
+	}
+	got, err = implicit.resolvedSandboxID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "codex" {
+		t.Errorf("resolvedSandboxID() = %q, want codex", got)
+	}
+
+	invalid := Config{
+		command:           []string{"codex"},
+		sandboxID:         "../tools",
+		privateRuntimeDir: true,
+	}
+	if _, err := invalid.resolvedSandboxID(); err == nil {
+		t.Error("resolvedSandboxID should reject an invalid explicit ID")
+	}
+}
+
+func TestIsolatedHomePath(t *testing.T) {
+	got, err := isolatedHomePath("/home/user", "tools")
 	if err != nil {
 		t.Fatalf("isolatedHomePath returned error: %v", err)
 	}
 
-	want := "/home/user/.var/app/internal.bubble.app"
+	want := "/home/user/.var/app/internal.bubble.tools"
 	if got != want {
 		t.Errorf("isolatedHomePath() = %q, want %q", got, want)
 	}
 }
 
-func TestIsolatedHomePathCustomExpandsTilde(t *testing.T) {
-	got, err := isolatedHomePath("/home/user", "app", "~/shared-home")
+func TestIsolatedHomePathRejectsInvalidHome(t *testing.T) {
+	for _, home := range []string{"", "relative/home"} {
+		if _, err := isolatedHomePath(home, "tools"); err == nil {
+			t.Errorf("isolatedHomePath(%q, tools) should fail", home)
+		}
+	}
+}
+
+func TestPreparePrivateRuntimeDir(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", root)
+
+	got, err := preparePrivateRuntimeDir("tools")
 	if err != nil {
-		t.Fatalf("isolatedHomePath returned error: %v", err)
+		t.Fatalf("preparePrivateRuntimeDir returned error: %v", err)
 	}
 
-	want := "/home/user/shared-home"
+	want := filepath.Join(root, "bubble", "tools")
 	if got != want {
-		t.Errorf("isolatedHomePath() = %q, want %q", got, want)
+		t.Errorf("preparePrivateRuntimeDir() = %q, want %q", got, want)
 	}
+	for _, path := range []string{filepath.Join(root, "bubble"), want} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Errorf("%s mode = %04o, want 0700", path, info.Mode().Perm())
+		}
+	}
+
+	again, err := preparePrivateRuntimeDir("tools")
+	if err != nil {
+		t.Fatalf("second preparePrivateRuntimeDir returned error: %v", err)
+	}
+	if again != got {
+		t.Errorf("runtime path changed: %q != %q", again, got)
+	}
+}
+
+func TestPreparePrivateRuntimeDirRejectsUnsafePaths(t *testing.T) {
+	t.Run("insecure root", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Chmod(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", root)
+
+		if _, err := preparePrivateRuntimeDir("tools"); err == nil {
+			t.Fatal("preparePrivateRuntimeDir should reject an insecure root")
+		}
+	})
+
+	t.Run("symlink sandbox directory", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Chmod(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		bubbleDir := filepath.Join(root, "bubble")
+		if err := os.Mkdir(bubbleDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(root, "target")
+		if err := os.Mkdir(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(bubbleDir, "tools")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("XDG_RUNTIME_DIR", root)
+
+		if _, err := preparePrivateRuntimeDir("tools"); err == nil {
+			t.Fatal("preparePrivateRuntimeDir should reject a symlink")
+		}
+	})
 }
 
 func TestMirrorHostPath(t *testing.T) {
@@ -227,5 +386,53 @@ func TestValidatePath(t *testing.T) {
 
 	if err := validatePath("/nonexistent/path"); err == nil {
 		t.Error("validatePath on nonexistent path should return error")
+	}
+}
+
+func TestBwrapArgsPrivateRuntimeIsAuthoritative(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", root)
+	t.Setenv("HOME", home)
+
+	config := Config{
+		command:           []string{"codex"},
+		shareCwd:          false,
+		sandboxID:         "tools",
+		privateRuntimeDir: true,
+		whitelistEnv:      true,
+		extraOptions: []ExtraOption{
+			bwrapArgOption{
+				flag:   "--setenv",
+				values: []string{"XDG_RUNTIME_DIR", "/tmp/override"},
+			},
+		},
+	}
+
+	args, err := config.bwrapArgs()
+	if err != nil {
+		t.Fatalf("bwrapArgs returned error: %v", err)
+	}
+
+	runtimeDir := filepath.Join(root, "bubble", "tools")
+	wantSuffix := []string{
+		"--setenv", "BUBBLE_ID", "tools",
+		"--bind", runtimeDir, runtimeDir,
+		"--setenv", "XDG_RUNTIME_DIR", runtimeDir,
+		"--setenv", "BUBBLE_RUNTIME_DIR", runtimeDir,
+	}
+	if !reflect.DeepEqual(args[len(args)-len(wantSuffix):], wantSuffix) {
+		t.Errorf("bwrapArgs suffix\n got: %v\nwant: %v", args[len(args)-len(wantSuffix):], wantSuffix)
+	}
+
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--clearenv") {
+		t.Error("bwrapArgs should preserve --clearenv")
+	}
+	if !strings.Contains(joined, "--setenv XDG_RUNTIME_DIR /tmp/override") {
+		t.Error("bwrapArgs should preserve the user-provided argument before overriding it")
 	}
 }
