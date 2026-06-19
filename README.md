@@ -14,6 +14,7 @@ bubble [OPTIONS] -- PROGRAM [ARGS...]
 
 - Network access (use `-n` to allow)
 - Filesystem access except paths listed below
+- Host PID namespace access (use `--host-pid` to allow)
 
 **ALLOWED by default:**
 
@@ -30,6 +31,7 @@ bubble [OPTIONS] -- PROGRAM [ARGS...]
 -p                  Do not share current working directory
 -H                  Use an isolated HOME
 --id ID             Name isolated directories (default: PROGRAM)
+--host-pid          Use the host PID namespace
 -R, --xdg-runtime   Use a private XDG_RUNTIME_DIR
 -r PATH             Mount PATH read-only (repeatable)
 -w PATH             Mount PATH read-write (repeatable)
@@ -52,6 +54,9 @@ bubble -H -r /path/to/data -- my-program
 # Run multiple commands with the same isolated HOME
 bubble --id tools -H -- tool-a
 bubble --id tools -H -- tool-b
+
+# Run with access to host process IDs
+bubble --host-pid -- ps -eo pid,comm
 
 # Clear environment and whitelist specific environment variables
 bubble -e HOME -e USER -e PATH -- my-program

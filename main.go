@@ -18,6 +18,7 @@ Options:
 -p              Do not share current working directory
 -H              Use an isolated HOME
 --id ID     	Name isolated directories (default: PROGRAM)
+--host-pid      Use the host PID namespace
 -R, --xdg-runtime
                 Use a private XDG_RUNTIME_DIR
 -r PATH         Mount PATH read-only (repeatable)
@@ -30,8 +31,15 @@ Any other option (before --) is directly passed to bwrap.
 `
 
 var (
+	defaultNamespaceArgs = []string{"--unshare-all"}
+
+	hostPIDNamespaceArgs = []string{
+		"--unshare-user-try", "--unshare-ipc", "--unshare-net",
+		"--unshare-uts", "--unshare-cgroup-try",
+	}
+
 	baseArgs = []string{
-		"--unshare-all", "--die-with-parent", "--new-session",
+		"--die-with-parent", "--new-session",
 		"--dev", "/dev",
 		"--proc", "/proc",
 		"--tmpfs", "/tmp",
@@ -59,6 +67,7 @@ type Config struct {
 	isolatedHome      bool
 	sandboxID         string
 	enableNetwork     bool
+	hostPID           bool
 	privateRuntimeDir bool
 	whitelistEnv      bool
 	extraOptions      []ExtraOption
@@ -111,7 +120,13 @@ func (c *Config) bwrapArgs() ([]string, error) {
 		return nil, err
 	}
 
-	bwrapArgs := append([]string{}, baseArgs...)
+	var bwrapArgs []string
+	if c.hostPID {
+		bwrapArgs = append(bwrapArgs, hostPIDNamespaceArgs...)
+	} else {
+		bwrapArgs = append(bwrapArgs, defaultNamespaceArgs...)
+	}
+	bwrapArgs = append(bwrapArgs, baseArgs...)
 
 	for _, path := range systemPaths {
 		if _, err := os.Stat(path); err == nil {
@@ -233,6 +248,8 @@ func (c *Config) parseArgs(args []string) error {
 				return err
 			}
 			c.sandboxID = id
+		case "--host-pid":
+			c.hostPID = true
 		case "-R", "--xdg-runtime":
 			c.privateRuntimeDir = true
 		case "-r":

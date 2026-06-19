@@ -181,6 +181,20 @@ func TestParseArgsNamedIsolationShortOptions(t *testing.T) {
 	}
 }
 
+func TestParseArgsHostPID(t *testing.T) {
+	var config Config
+	if err := config.parseArgs([]string{"--host-pid", "--", "app"}); err != nil {
+		t.Fatalf("parseArgs returned error: %v", err)
+	}
+
+	if !config.hostPID {
+		t.Fatal("parseArgs did not enable host PID namespace")
+	}
+	if !reflect.DeepEqual(config.command, []string{"app"}) {
+		t.Errorf("command\n got: %v\nwant: %v", config.command, []string{"app"})
+	}
+}
+
 func TestParseArgsRejectsMissingValues(t *testing.T) {
 	for _, args := range [][]string{
 		{"--id"},
@@ -386,6 +400,49 @@ func TestValidatePath(t *testing.T) {
 
 	if err := validatePath("/nonexistent/path"); err == nil {
 		t.Error("validatePath on nonexistent path should return error")
+	}
+}
+
+func TestBwrapArgsHostPID(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	config := Config{
+		command:  []string{"app"},
+		hostPID:  true,
+		shareCwd: false,
+	}
+
+	args, err := config.bwrapArgs()
+	if err != nil {
+		t.Fatalf("bwrapArgs returned error: %v", err)
+	}
+
+	wantPrefix := []string{
+		"--unshare-user-try",
+		"--unshare-ipc",
+		"--unshare-net",
+		"--unshare-uts",
+		"--unshare-cgroup-try",
+		"--die-with-parent",
+		"--new-session",
+		"--dev",
+		"/dev",
+		"--proc",
+		"/proc",
+		"--tmpfs",
+		"/tmp",
+	}
+	if !reflect.DeepEqual(args[:len(wantPrefix)], wantPrefix) {
+		t.Errorf("bwrapArgs prefix\n got: %v\nwant: %v", args[:len(wantPrefix)], wantPrefix)
+	}
+
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "--unshare-all") {
+		t.Error("host PID mode must not use --unshare-all")
+	}
+	if strings.Contains(joined, "--unshare-pid") {
+		t.Error("host PID mode must not unshare the PID namespace")
 	}
 }
 
