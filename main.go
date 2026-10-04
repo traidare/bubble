@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -198,7 +199,7 @@ func (c *Config) bwrapArgs() ([]string, error) {
 		if c.isolatedHome && cwd == homeDir {
 			fmt.Fprintf(os.Stderr, "Not sharing CWD %q, since `isolatedHome` was enabled...\n", homeDir)
 		} else {
-			cwdArgs, err := cwdBindArgs(cwd)
+			cwdArgs, err := cwdBindArgs(cwd, bwrapArgs)
 			if err != nil {
 				return nil, fmt.Errorf("could not bind CWD: %w", err)
 			}
@@ -529,12 +530,37 @@ func symlinkBindArgs(path, bindFlag string) []string {
 }
 
 // cwdBindArgs returns bwrap arguments to share the CWD read-write.
-// Symlinks in the path are resolved so that bwrap always operates on real
-// directories — bwrap cannot create mount points through symlink components.
-func cwdBindArgs(cwd string) ([]string, error) {
+// It's bound at its real path, and at its symlinked path unless sandboxArgs
+// already expose the symlinks (bwrap can't mount on symlinks).
+func cwdBindArgs(cwd string, sandboxArgs []string) ([]string, error) {
 	realCwd, err := filepath.EvalSymlinks(cwd)
 	if err != nil {
 		return nil, err
 	}
-	return []string{"--bind", realCwd, realCwd, "--chdir", realCwd}, nil
+	args := []string{"--bind", realCwd, realCwd}
+	if cwd != realCwd && !symlinksVisible(slices.Concat(sandboxArgs, args), cwd, realCwd) {
+		args = append(args, "--bind", realCwd, cwd)
+	}
+	return append(args, "--chdir", cwd), nil
+}
+
+// symlinksVisible reports whether path's symlinks are below the last bind
+// mount in args covering path, and that mount mirrors the host.
+func symlinksVisible(args []string, path, realPath string) bool {
+	var dest string
+	var mirrored bool
+	for i := 0; i+2 < len(args); i++ {
+		switch args[i] {
+		case "--bind", "--ro-bind", "--dev-bind", "--bind-try", "--ro-bind-try", "--dev-bind-try":
+			src, dst := filepath.Clean(args[i+1]), filepath.Clean(args[i+2])
+			if dst == path || strings.HasPrefix(path, strings.TrimSuffix(dst, "/")+"/") {
+				dest, mirrored = dst, src == dst
+			}
+		}
+	}
+	if !mirrored {
+		return false
+	}
+	realDest, err := filepath.EvalSymlinks(dest)
+	return err == nil && filepath.Join(realDest, strings.TrimPrefix(path, dest)) != realPath
 }

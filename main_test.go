@@ -11,7 +11,7 @@ import (
 func TestCwdBindArgs_NoSymlinks(t *testing.T) {
 	dir := t.TempDir()
 
-	got, err := cwdBindArgs(dir)
+	got, err := cwdBindArgs(dir, nil)
 	if err != nil {
 		t.Fatalf("cwdBindArgs(%q) returned error: %v", dir, err)
 	}
@@ -36,13 +36,17 @@ func TestCwdBindArgs_WithSymlink(t *testing.T) {
 	}
 
 	cwdViaSymlink := filepath.Join(linkPath, "sub")
-	got, err := cwdBindArgs(cwdViaSymlink)
+	got, err := cwdBindArgs(cwdViaSymlink, nil)
 	if err != nil {
 		t.Fatalf("cwdBindArgs(%q) returned error: %v", cwdViaSymlink, err)
 	}
 
-	// Should resolve to the real path, not try to preserve the symlink path.
-	want := []string{"--bind", realDir, realDir, "--chdir", realDir}
+	// Should bind the real path, and preserve the symlink path for the CWD.
+	want := []string{
+		"--bind", realDir, realDir,
+		"--bind", realDir, cwdViaSymlink,
+		"--chdir", cwdViaSymlink,
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("cwdBindArgs(%q)\n got: %v\nwant: %v", cwdViaSymlink, got, want)
 	}
@@ -64,21 +68,82 @@ func TestCwdBindArgs_ChainedSymlinks(t *testing.T) {
 	}
 
 	cwdViaChain := filepath.Join(base, "b", "sub")
-	got, err := cwdBindArgs(cwdViaChain)
+	got, err := cwdBindArgs(cwdViaChain, nil)
 	if err != nil {
 		t.Fatalf("cwdBindArgs(%q) returned error: %v", cwdViaChain, err)
 	}
 
-	want := []string{"--bind", realDir, realDir, "--chdir", realDir}
+	want := []string{
+		"--bind", realDir, realDir,
+		"--bind", realDir, cwdViaChain,
+		"--chdir", cwdViaChain,
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("cwdBindArgs(%q)\n got: %v\nwant: %v", cwdViaChain, got, want)
 	}
 }
 
 func TestCwdBindArgs_NonexistentPath(t *testing.T) {
-	_, err := cwdBindArgs("/nonexistent/path/that/does/not/exist")
+	_, err := cwdBindArgs("/nonexistent/path/that/does/not/exist", nil)
 	if err == nil {
 		t.Error("cwdBindArgs on nonexistent path should return error")
+	}
+}
+
+func TestCwdBindArgs_WithMounts(t *testing.T) {
+	// Create: src/real/sub, src/apps/memories -> src/real, link -> src/real
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	realDir := filepath.Join(src, "real")
+	if err := os.MkdirAll(filepath.Join(realDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(src, "apps"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	memories := filepath.Join(src, "apps", "memories")
+	if err := os.Symlink(realDir, memories); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name        string
+		cwd         string
+		mountArgs   []string
+		logicalBind bool
+	}{
+		{"symlink in mounted dir", memories, []string{"--ro-bind", src, src}, false},
+		{"below symlink in mounted dir", filepath.Join(memories, "sub"), []string{"--ro-bind", src, src}, false},
+		{"symlink in mounted root", memories, []string{"--ro-bind", "/", "/"}, false},
+		{"mount from other path", memories, []string{"--bind", base, src}, true},
+		{"mounted symlink", link, []string{"--ro-bind", link, link}, true},
+		{"below mounted symlink", filepath.Join(link, "sub"), []string{"--ro-bind", link, link}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := cwdBindArgs(tt.cwd, tt.mountArgs)
+			if err != nil {
+				t.Fatalf("cwdBindArgs(%q) returned error: %v", tt.cwd, err)
+			}
+
+			realCwd, err := filepath.EvalSymlinks(tt.cwd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"--bind", realCwd, realCwd}
+			if tt.logicalBind {
+				want = append(want, "--bind", realCwd, tt.cwd)
+			}
+			want = append(want, "--chdir", tt.cwd)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("cwdBindArgs(%q)\n got: %v\nwant: %v", tt.cwd, got, want)
+			}
+		})
 	}
 }
 
