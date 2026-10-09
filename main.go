@@ -25,7 +25,7 @@ Options:
 -r PATH         Mount PATH read-only (repeatable)
 -w PATH         Mount PATH read-write (repeatable)
 -e VAR          Set environment variable VAR from current environment (repeatable)
--v              Show debug information
+--dry-run       Print the bwrap command without executing it
 -h, --help      Show this help message
 
 Any other option (before --) is directly passed to bwrap.
@@ -64,7 +64,7 @@ var (
 type Config struct {
 	command           []string
 	shareCwd          bool
-	verbose           bool
+	dryRun            bool
 	isolatedHome      bool
 	sandboxID         string
 	enableNetwork     bool
@@ -102,12 +102,13 @@ func (c *Config) Run() error {
 	}
 
 	args := append(bwrapArgs, c.command...)
+	if c.dryRun {
+		fmt.Println(shellJoin(append([]string{"bwrap"}, args...)))
+		return nil
+	}
+
 	cmd := exec.Command("bwrap", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-
-	if c.verbose {
-		fmt.Fprintf(os.Stderr, "[sandbox] bwrap %s\n", strings.Join(args, " "))
-	}
 
 	if err := cmd.Run(); err != nil {
 		return err
@@ -149,8 +150,10 @@ func (c *Config) bwrapArgs() ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve isolated home: %w", err)
 		}
-		if err := os.MkdirAll(isolatedPath, 0o755); err != nil {
-			return nil, fmt.Errorf("failed to create isolated home: %w", err)
+		if !c.dryRun {
+			if err := os.MkdirAll(isolatedPath, 0o755); err != nil {
+				return nil, fmt.Errorf("failed to create isolated home: %w", err)
+			}
 		}
 		bwrapArgs = append(bwrapArgs, "--bind", isolatedPath, homeDir)
 	}
@@ -178,9 +181,11 @@ func (c *Config) bwrapArgs() ([]string, error) {
 	}
 
 	if c.privateRuntimeDir {
-		runtimeDir, err := preparePrivateRuntimeDir(sandboxID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to prepare private runtime: %w", err)
+		runtimeDir := privateRuntimeDirPath(sandboxID)
+		if !c.dryRun {
+			if _, err := preparePrivateRuntimeDir(sandboxID); err != nil {
+				return nil, fmt.Errorf("failed to prepare private runtime: %w", err)
+			}
 		}
 		bwrapArgs = append(
 			bwrapArgs,
@@ -232,8 +237,8 @@ func (c *Config) parseArgs(args []string) error {
 		case "-h", "--help":
 			fmt.Print(usage)
 			os.Exit(0)
-		case "-v":
-			c.verbose = true
+		case "--dry-run":
+			c.dryRun = true
 		case "-n":
 			c.enableNetwork = true
 		case "-p":
@@ -367,18 +372,20 @@ func runtimeRoot() string {
 	return fmt.Sprintf("/run/user/%d", os.Getuid())
 }
 
+func privateRuntimeDirPath(sandboxID string) string {
+	return filepath.Join(runtimeRoot(), "bubble", sandboxID)
+}
+
 func preparePrivateRuntimeDir(sandboxID string) (string, error) {
 	root := runtimeRoot()
 	if err := validateSecureRuntimeDir(root); err != nil {
 		return "", fmt.Errorf("invalid runtime root %q: %w", root, err)
 	}
 
-	bubbleDir := filepath.Join(root, "bubble")
-	if err := ensureSecureRuntimeDir(bubbleDir); err != nil {
+	sandboxDir := privateRuntimeDirPath(sandboxID)
+	if err := ensureSecureRuntimeDir(filepath.Dir(sandboxDir)); err != nil {
 		return "", err
 	}
-
-	sandboxDir := filepath.Join(bubbleDir, sandboxID)
 	if err := ensureSecureRuntimeDir(sandboxDir); err != nil {
 		return "", err
 	}
@@ -443,6 +450,21 @@ func validateSecureRuntimeDirInfo(path string, info os.FileInfo) error {
 		return fmt.Errorf("remove runtime directory write test: %w", err)
 	}
 	return nil
+}
+
+var shellSafePattern = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
+
+// shellJoin joins args into a string that can be pasted into a POSIX shell.
+func shellJoin(args []string) string {
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		if shellSafePattern.MatchString(arg) {
+			quoted[i] = arg
+		} else {
+			quoted[i] = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(quoted, " ")
 }
 
 func validatePath(path string) error {

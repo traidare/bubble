@@ -558,3 +558,11 @@ func TestBwrapArgsPrivateRuntimeIsAuthoritative(t *testing.T) {
 		t.Error("bwrapArgs should preserve the user-provided argument before overriding it")
 	}
 }
+
+func TestShellJoin(t *testing.T) {
+	got := shellJoin([]string{"bwrap", "--setenv", "FOO", "a b", "it's", "", "/nix/store/x-1.0", "$HOME"})
+	want := `bwrap --setenv FOO 'a b' 'it'\''s' '' /nix/store/x-1.0 '$HOME'`
+	if got != want {
+		t.Errorf("shellJoin\n got: %s\nwant: %s", got, want)
+	}
+}

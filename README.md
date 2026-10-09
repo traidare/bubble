@@ -36,7 +36,7 @@ bubble [OPTIONS] -- PROGRAM [ARGS...]
 -r PATH             Mount PATH read-only (repeatable)
 -w PATH             Mount PATH read-write (repeatable)
 -e VAR              Whitelist environment variable VAR (repeatable, prepends `--clearenv`)
--v                  Show debug information
+--dry-run           Print the bwrap command without executing it
 -h, --help          Show help message
 ```
 
