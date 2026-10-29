@@ -35,12 +35,20 @@ bubble [OPTIONS] -- PROGRAM [ARGS...]
 -R, --xdg-runtime   Use a private XDG_RUNTIME_DIR
 -r PATH             Mount PATH read-only (repeatable)
 -w PATH             Mount PATH read-write (repeatable)
+--device PATH       Mount a device at the same path (repeatable)
+--args-file FILE    Load options from a JSON array (repeatable)
 -e VAR              Whitelist environment variable VAR (repeatable, prepends `--clearenv`)
 --dry-run           Print the bwrap command without executing it
 -h, --help          Show help message
 ```
 
 Any unrecognized option (before `--`) is passed directly to bwrap.
+
+Argument files contain literal option tokens, for example:
+
+```json
+["--id", "tools", "-n", "-H", "-r", "../data", "--device", "/dev/kvm"]
+```
 
 ### Examples
 

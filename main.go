@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -24,6 +25,9 @@ Options:
                 Use a private XDG_RUNTIME_DIR
 -r PATH         Mount PATH read-only (repeatable)
 -w PATH         Mount PATH read-write (repeatable)
+--device PATH   Mount a device at the same path (repeatable)
+--args-file FILE
+                Load options from a JSON array (repeatable)
 -e VAR          Set environment variable VAR from current environment (repeatable)
 --dry-run       Print the bwrap command without executing it
 -h, --help      Show this help message
@@ -90,18 +94,25 @@ func main() {
 	}
 
 	if err := config.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			os.Exit(processExitCode(exitErr))
+		}
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
 }
 
 func (c *Config) Run() error {
+	if len(c.command) == 0 {
+		return ErrMissingCommand
+	}
 	bwrapArgs, err := c.bwrapArgs()
 	if err != nil {
 		return err
 	}
 
-	args := append(bwrapArgs, c.command...)
+	args := append(append(bwrapArgs, "--"), c.command...)
 	if c.dryRun {
 		fmt.Println(shellJoin(append([]string{"bwrap"}, args...)))
 		return nil
@@ -173,7 +184,9 @@ func (c *Config) bwrapArgs() ([]string, error) {
 
 	// Process extra options in the order they were given
 	for _, opt := range c.extraOptions {
-		opt.apply(&bwrapArgs)
+		if err := opt.apply(&bwrapArgs); err != nil {
+			return nil, err
+		}
 	}
 
 	if c.isolatedHome || c.privateRuntimeDir {
@@ -217,8 +230,15 @@ func (c *Config) bwrapArgs() ([]string, error) {
 var ErrMissingCommand = errors.New("no command specified")
 
 func (c *Config) parseArgs(args []string) error {
+	return c.parseOptions(args, "")
+}
+
+// fileDir is nonempty for options read from an argument file. Such files cannot
+// supply a command or include other files, and their path shortcuts are relative
+// to their own directory.
+func (c *Config) parseOptions(args []string, fileDir string) error {
 	popArg := func(flag string, args *[]string) (string, error) {
-		if len(*args) == 0 || (*args)[0] == "--" {
+		if len(*args) == 0 || (*args)[0] == "--" || (*args)[0] == "" {
 			return "", fmt.Errorf("%s requires a value", flag)
 		}
 		val := (*args)[0]
@@ -232,11 +252,31 @@ func (c *Config) parseArgs(args []string) error {
 
 		switch arg {
 		case "--":
+			if fileDir != "" {
+				return errors.New("argument files may contain options only, not -- or a command")
+			}
+			if len(args) == 0 {
+				return ErrMissingCommand
+			}
 			c.command = args
 			return nil
 		case "-h", "--help":
+			if fileDir != "" {
+				return errors.New("help is not an argument-file option")
+			}
 			fmt.Print(usage)
 			os.Exit(0)
+		case "--args-file":
+			if fileDir != "" {
+				return errors.New("argument files cannot include other argument files")
+			}
+			path, err := popArg(arg, &args)
+			if err != nil {
+				return err
+			}
+			if err := c.readArgsFile(path); err != nil {
+				return err
+			}
 		case "--dry-run":
 			c.dryRun = true
 		case "-n":
@@ -258,24 +298,25 @@ func (c *Config) parseArgs(args []string) error {
 			c.hostPID = true
 		case "-R", "--xdg-runtime":
 			c.privateRuntimeDir = true
-		case "-r":
+		case "-r", "-w", "--device":
 			path, err := popArg(arg, &args)
 			if err != nil {
 				return err
 			}
-			if err := validatePath(path); err != nil {
-				return err
-			}
-			c.extraOptions = append(c.extraOptions, pathROOption{path})
-		case "-w":
-			path, err := popArg(arg, &args)
-			if err != nil {
-				return err
+			if fileDir != "" && !filepath.IsAbs(path) {
+				path = filepath.Join(fileDir, path)
 			}
 			if err := validatePath(path); err != nil {
-				return err
+				return fmt.Errorf("%s %q: %w", arg, path, err)
 			}
-			c.extraOptions = append(c.extraOptions, pathRWOption{path})
+			switch arg {
+			case "-r":
+				c.extraOptions = append(c.extraOptions, pathROOption{path})
+			case "-w":
+				c.extraOptions = append(c.extraOptions, pathRWOption{path})
+			case "--device":
+				c.extraOptions = append(c.extraOptions, pathDeviceOption{path})
+			}
 		case "-e":
 			envVar, err := popArg(arg, &args)
 			if err != nil {
@@ -295,13 +336,55 @@ func (c *Config) parseArgs(args []string) error {
 
 				c.extraOptions = append(c.extraOptions, bwrapArgOption{flag: arg, values: bwrapValues})
 			} else {
+				if fileDir != "" {
+					return fmt.Errorf("argument files may contain options only, found %q", arg)
+				}
 				c.command = append([]string{arg}, args...)
 				return nil
 			}
 		}
 	}
 
+	if fileDir != "" {
+		return nil
+	}
 	return ErrMissingCommand
+}
+
+func (c *Config) readArgsFile(path string) error {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(absolute)
+	if err != nil {
+		return fmt.Errorf("argument file %q: %w", path, err)
+	}
+	var values []any
+	if err := json.Unmarshal(data, &values); err != nil {
+		return fmt.Errorf("argument file %q: expected a JSON array of strings: %w", path, err)
+	}
+	if values == nil {
+		return fmt.Errorf("argument file %q: expected a JSON array of strings", path)
+	}
+	args := make([]string, len(values))
+	for i, value := range values {
+		var ok bool
+		if args[i], ok = value.(string); !ok {
+			return fmt.Errorf("argument file %q: element %d must be a string", path, i+1)
+		}
+	}
+	if err := c.parseOptions(args, filepath.Dir(absolute)); err != nil {
+		return fmt.Errorf("argument file %q: %w", path, err)
+	}
+	return nil
+}
+
+func processExitCode(err *exec.ExitError) int {
+	if status, ok := err.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return err.ExitCode()
 }
 
 var sandboxIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -479,40 +562,52 @@ func validatePath(path string) error {
 }
 
 type ExtraOption interface {
-	apply(args *[]string)
+	apply(args *[]string) error
 }
 
 type (
-	pathROOption   struct{ path string }
-	pathRWOption   struct{ path string }
-	envOption      struct{ varName string }
-	bwrapArgOption struct {
+	pathROOption     struct{ path string }
+	pathRWOption     struct{ path string }
+	pathDeviceOption struct{ path string }
+	envOption        struct{ varName string }
+	bwrapArgOption   struct {
 		flag   string
 		values []string
 	}
 )
 
-func (o pathROOption) apply(args *[]string) {
-	if optArgs, err := mirrorHostPath(o.path, "--ro-bind"); err == nil {
-		*args = append(*args, optArgs...)
-	}
+func (o pathROOption) apply(args *[]string) error {
+	return appendHostPath(args, o.path, "--ro-bind")
 }
 
-func (o pathRWOption) apply(args *[]string) {
-	if optArgs, err := mirrorHostPath(o.path, "--bind"); err == nil {
-		*args = append(*args, optArgs...)
-	}
+func (o pathRWOption) apply(args *[]string) error {
+	return appendHostPath(args, o.path, "--bind")
 }
 
-func (o envOption) apply(args *[]string) {
+func (o pathDeviceOption) apply(args *[]string) error {
+	return appendHostPath(args, o.path, "--dev-bind")
+}
+
+func appendHostPath(args *[]string, path, flag string) error {
+	optArgs, err := mirrorHostPath(path, flag)
+	if err != nil {
+		return fmt.Errorf("mount %q: %w", path, err)
+	}
+	*args = append(*args, optArgs...)
+	return nil
+}
+
+func (o envOption) apply(args *[]string) error {
 	if value, ok := os.LookupEnv(o.varName); ok {
 		*args = append(*args, "--setenv", o.varName, value)
 	}
+	return nil
 }
 
-func (o bwrapArgOption) apply(args *[]string) {
+func (o bwrapArgOption) apply(args *[]string) error {
 	*args = append(*args, o.flag)
 	*args = append(*args, o.values...)
+	return nil
 }
 
 func mirrorHostPath(path, flag string) ([]string, error) {

@@ -1,12 +1,114 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestArgumentFiles(t *testing.T) {
+	root := t.TempDir()
+	data := filepath.Join(root, "data with spaces")
+	if err := os.Mkdir(data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "options.json")
+	if err := os.WriteFile(file, []byte(`["--id","files","-r","data with spaces","--device","/dev/null"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &Config{}
+	if err := c.parseArgs([]string{"--id", "before", "--args-file", file, "--id", "after", "-w", data, "--", "app", "--args-file", "literal"}); err != nil {
+		t.Fatal(err)
+	}
+	if c.sandboxID != "after" {
+		t.Fatalf("option order lost: %q", c.sandboxID)
+	}
+	if !reflect.DeepEqual(c.command, []string{"app", "--args-file", "literal"}) {
+		t.Fatalf("command changed: %q", c.command)
+	}
+	var got []string
+	for _, opt := range c.extraOptions {
+		if err := opt.apply(&got); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"--ro-bind", data, data, "--dev-bind", "/dev/null", "/dev/null", "--bind", data, data}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestArgumentFileErrors(t *testing.T) {
+	for _, content := range []string{`null`, `{}`, `[1]`, `[null]`, `[] trailing`, `["app"]`, `["--","app"]`, `["-r"]`, `["--args-file","other"]`, `["--help"]`} {
+		t.Run(content, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "bad.json")
+			if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := (&Config{}).parseArgs([]string{"--args-file", file, "--", "app"})
+			if err == nil || !strings.Contains(err.Error(), file) {
+				t.Fatalf("expected an error naming %s, got %v", file, err)
+			}
+		})
+	}
+	for _, args := range [][]string{{"--"}, {"--args-file"}, {"--device"}, {"--args-file", "/no/such/options.json", "--", "app"}} {
+		if err := (&Config{}).parseArgs(args); err == nil {
+			t.Fatalf("accepted invalid arguments %q", args)
+		}
+	}
+}
+
+func TestRemovedMountFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "removed")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &Config{command: []string{"true"}}
+	if err := c.parseArgs([]string{"-r", path, "--", "true"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.bwrapArgs(); err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("expected mount failure, got %v", err)
+	}
+}
+
+func TestDryRunDoesNotCreateDirectories(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "absent-home")
+	runtime := filepath.Join(t.TempDir(), "absent-runtime")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	c := &Config{command: []string{"true"}, sandboxID: "dry", dryRun: true, isolatedHome: true, privateRuntimeDir: true}
+	if _, err := c.bwrapArgs(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{home, runtime} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("dry run created %q", path)
+		}
+	}
+}
+
+func TestRunExitStatusAndCommandArguments(t *testing.T) {
+	// Substitute bwrap to test the process boundary without requiring namespaces.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bwrap"), []byte("#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	c := &Config{command: []string{"/bin/sh", "-c", `test "$1" = 'a b;$x' && exit 42`, "sh", "a b;$x"}}
+	err := c.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || processExitCode(exitErr) != 42 {
+		t.Fatalf("exit status/argv lost: %v", err)
+	}
+}
 
 func TestCwdBindArgs_NoSymlinks(t *testing.T) {
 	dir := t.TempDir()
