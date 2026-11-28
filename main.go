@@ -4,13 +4,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"iter"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 )
 
 const usage = `Usage: bubble [OPTIONS] -- PROGRAM [ARGS...]
@@ -26,6 +30,9 @@ Options:
 -r PATH         Mount PATH read-only (repeatable)
 -w PATH         Mount PATH read-write (repeatable)
 --device PATH   Mount a device at the same path (repeatable)
+--deny-write PATH
+                Fail if a writable mount contains PATH or a symlink on the
+                way to it, or lies within PATH (repeatable)
 --args-file FILE
                 Load options from a JSON array (repeatable)
 -e VAR          Set environment variable VAR from current environment (repeatable)
@@ -63,6 +70,46 @@ var (
 		"/etc/ssl",
 		"/etc/static/ssl",
 	}
+
+	// The bwrap options that bubble knows: their number of values, and how many
+	// of the first ones are sources that the sandbox can write. Missing, as
+	// --deny-write cannot check them, are --args, which reads more options from a
+	// descriptor, and --not-a-security-boundary, which can leave read-only
+	// submounts writable.
+	bwrapOptions = map[string]struct{ values, writable int }{
+		"--version": {}, "--level-prefix": {},
+		"--unshare-user": {}, "--unshare-pid": {}, "--unshare-cgroup": {}, "--disable-userns": {},
+		"--assert-userns-disabled": {}, "--clearenv": {}, "--as-pid-1": {},
+		"--unshare-all": {}, "--share-net": {}, "--unshare-user-try": {}, "--unshare-ipc": {},
+		"--unshare-net": {}, "--unshare-uts": {}, "--unshare-cgroup-try": {},
+		"--new-session": {}, "--die-with-parent": {},
+
+		"--argv0": {1, 0}, "--chdir": {1, 0}, "--remount-ro": {1, 0}, "--overlay-src": {1, 0},
+		"--tmp-overlay": {1, 0}, "--ro-overlay": {1, 0}, "--tmpfs": {1, 0}, "--dir": {1, 0},
+		"--proc": {1, 0}, "--dev": {1, 0}, "--mqueue": {1, 0}, "--exec-label": {1, 0},
+		"--file-label": {1, 0}, "--lock-file": {1, 0}, "--sync-fd": {1, 0}, "--block-fd": {1, 0},
+		"--userns-block-fd": {1, 0}, "--info-fd": {1, 0}, "--json-status-fd": {1, 0},
+		"--seccomp": {1, 0}, "--add-seccomp-fd": {1, 0}, "--userns": {1, 0}, "--userns2": {1, 0},
+		"--pidns": {1, 0}, "--unsetenv": {1, 0}, "--uid": {1, 0}, "--gid": {1, 0},
+		"--hostname": {1, 0}, "--cap-add": {1, 0}, "--cap-drop": {1, 0}, "--perms": {1, 0},
+		"--size": {1, 0},
+
+		"--setenv": {2, 0}, "--chmod": {2, 0}, "--ro-bind": {2, 0}, "--ro-bind-try": {2, 0},
+		"--ro-bind-fd": {2, 0}, "--file": {2, 0}, "--bind-data": {2, 0}, "--ro-bind-data": {2, 0},
+		"--symlink": {2, 0}, "--bind": {2, 1}, "--bind-try": {2, 1}, "--dev-bind": {2, 1},
+		"--dev-bind-try": {2, 1}, "--bind-fd": {2, 1},
+
+		"--overlay": {3, 2},
+	}
+
+	// The host devices that bwrap's --dev binds writable, besides the terminal
+	// on standard output.
+	devNodes = []string{"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty"}
+)
+
+const (
+	oPath = 0o10000000 // O_PATH, missing from syscall
+	wOK   = 2          // W_OK, missing from syscall
 )
 
 type Config struct {
@@ -76,6 +123,7 @@ type Config struct {
 	privateRuntimeDir bool
 	whitelistEnv      bool
 	extraOptions      []ExtraOption
+	deniedWrites      []string
 }
 
 func main() {
@@ -107,7 +155,7 @@ func (c *Config) Run() error {
 	if len(c.command) == 0 {
 		return ErrMissingCommand
 	}
-	bwrapArgs, err := c.bwrapArgs()
+	bwrapArgs, pinned, err := c.bwrapArgs()
 	if err != nil {
 		return err
 	}
@@ -121,16 +169,61 @@ func (c *Config) Run() error {
 	cmd := exec.Command("bwrap", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 
-	if err := cmd.Run(); err != nil {
+	err = cmd.Start()
+	for _, f := range pinned {
+		f.Close() // so that no later child inherits it
+	}
+	if err != nil {
 		return err
+	}
+	return cmd.Wait()
+}
+
+// bwrapArgs returns the bwrap options, and the descriptors of checked
+// --deny-write mounts that bwrap must inherit. Unless in a dry run, it creates
+// the isolated HOME and private runtime directory after checking them.
+func (c *Config) bwrapArgs() ([]string, []*os.File, error) {
+	args, dirs, err := c.uncheckedBwrapArgs()
+	if err != nil {
+		return nil, nil, err
+	}
+	if c.dryRun || dirs != (sandboxDirs{}) {
+		checked, _, err := c.checkDenyWrite(args, dirs, false)
+		if err != nil || c.dryRun {
+			return checked, nil, err
+		}
+		if err := dirs.create(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return c.checkDenyWrite(args, dirs, true)
+}
+
+type sandboxDirs struct{ home, runtime string }
+
+func (d sandboxDirs) has(path string) bool {
+	return path != "" && (path == d.home || path == d.runtime)
+}
+
+func (d sandboxDirs) create() error {
+	if d.home != "" {
+		if err := os.MkdirAll(d.home, 0o755); err != nil {
+			return fmt.Errorf("failed to create isolated home: %w", err)
+		}
+	}
+	if d.runtime != "" {
+		if err := preparePrivateRuntimeDir(d.runtime); err != nil {
+			return fmt.Errorf("failed to prepare private runtime: %w", err)
+		}
 	}
 	return nil
 }
 
-func (c *Config) bwrapArgs() ([]string, error) {
+func (c *Config) uncheckedBwrapArgs() ([]string, sandboxDirs, error) {
+	var dirs sandboxDirs
 	sandboxID, err := c.resolvedSandboxID()
 	if err != nil {
-		return nil, err
+		return nil, dirs, err
 	}
 
 	var bwrapArgs []string
@@ -157,16 +250,10 @@ func (c *Config) bwrapArgs() ([]string, error) {
 
 	homeDir := os.Getenv("HOME")
 	if c.isolatedHome {
-		isolatedPath, err := isolatedHomePath(homeDir, sandboxID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve isolated home: %w", err)
+		if dirs.home, err = isolatedHomePath(homeDir, sandboxID); err != nil {
+			return nil, dirs, fmt.Errorf("failed to resolve isolated home: %w", err)
 		}
-		if !c.dryRun {
-			if err := os.MkdirAll(isolatedPath, 0o755); err != nil {
-				return nil, fmt.Errorf("failed to create isolated home: %w", err)
-			}
-		}
-		bwrapArgs = append(bwrapArgs, "--bind", isolatedPath, homeDir)
+		bwrapArgs = append(bwrapArgs, "--bind", dirs.home, homeDir)
 	}
 
 	if c.enableNetwork {
@@ -185,7 +272,7 @@ func (c *Config) bwrapArgs() ([]string, error) {
 	// Process extra options in the order they were given
 	for _, opt := range c.extraOptions {
 		if err := opt.apply(&bwrapArgs); err != nil {
-			return nil, err
+			return nil, dirs, err
 		}
 	}
 
@@ -194,24 +281,19 @@ func (c *Config) bwrapArgs() ([]string, error) {
 	}
 
 	if c.privateRuntimeDir {
-		runtimeDir := privateRuntimeDirPath(sandboxID)
-		if !c.dryRun {
-			if _, err := preparePrivateRuntimeDir(sandboxID); err != nil {
-				return nil, fmt.Errorf("failed to prepare private runtime: %w", err)
-			}
-		}
+		dirs.runtime = privateRuntimeDirPath(sandboxID)
 		bwrapArgs = append(
 			bwrapArgs,
-			"--bind", runtimeDir, runtimeDir,
-			"--setenv", "XDG_RUNTIME_DIR", runtimeDir,
-			"--setenv", "BUBBLE_RUNTIME_DIR", runtimeDir,
+			"--bind", dirs.runtime, dirs.runtime,
+			"--setenv", "XDG_RUNTIME_DIR", dirs.runtime,
+			"--setenv", "BUBBLE_RUNTIME_DIR", dirs.runtime,
 		)
 	}
 
 	if c.shareCwd {
 		cwd, err := os.Getwd()
 		if err != nil {
-			return nil, fmt.Errorf("could not get CWD: %w", err)
+			return nil, dirs, fmt.Errorf("could not get CWD: %w", err)
 		}
 
 		if c.isolatedHome && cwd == homeDir {
@@ -219,12 +301,12 @@ func (c *Config) bwrapArgs() ([]string, error) {
 		} else {
 			cwdArgs, err := cwdBindArgs(cwd, bwrapArgs)
 			if err != nil {
-				return nil, fmt.Errorf("could not bind CWD: %w", err)
+				return nil, dirs, fmt.Errorf("could not bind CWD: %w", err)
 			}
 			bwrapArgs = append(bwrapArgs, cwdArgs...)
 		}
 	}
-	return bwrapArgs, nil
+	return bwrapArgs, dirs, nil
 }
 
 var ErrMissingCommand = errors.New("no command specified")
@@ -298,18 +380,17 @@ func (c *Config) parseOptions(args []string, fileDir string) error {
 			c.hostPID = true
 		case "-R", "--xdg-runtime":
 			c.privateRuntimeDir = true
-		case "-r", "-w", "--device":
+		case "-r", "-w", "--device", "--deny-write":
 			path, err := popArg(arg, &args)
 			if err != nil {
 				return err
 			}
 			if fileDir != "" && !filepath.IsAbs(path) {
-				path = filepath.Join(fileDir, path)
-			}
-			if err := validatePath(path); err != nil {
-				return fmt.Errorf("%s %q: %w", arg, path, err)
+				path = fileDir + "/" + path // without applying .. before symlinks
 			}
 			switch arg {
+			case "--deny-write":
+				c.deniedWrites = append(c.deniedWrites, path)
 			case "-r":
 				c.extraOptions = append(c.extraOptions, pathROOption{path})
 			case "-w":
@@ -325,23 +406,19 @@ func (c *Config) parseOptions(args []string, fileDir string) error {
 			c.extraOptions = append(c.extraOptions, envOption{envVar})
 			c.whitelistEnv = true
 		default:
-			if strings.HasPrefix(arg, "-") {
-				var bwrapValues []string
-
-				// Consume all following non-flag arguments as values for this flag
-				for len(args) > 0 && !strings.HasPrefix(args[0], "-") && args[0] != "--" {
-					bwrapValues = append(bwrapValues, args[0])
-					args = args[1:]
-				}
-
-				c.extraOptions = append(c.extraOptions, bwrapArgOption{flag: arg, values: bwrapValues})
-			} else {
+			if !strings.HasPrefix(arg, "-") {
 				if fileDir != "" {
 					return fmt.Errorf("argument files may contain options only, found %q", arg)
 				}
 				c.command = append([]string{arg}, args...)
 				return nil
 			}
+			n, known := bwrapValues(arg, args)
+			if known && (len(args) < n || slices.Contains(args[:n], "--")) {
+				return fmt.Errorf("%s is missing a value", arg)
+			}
+			c.extraOptions = append(c.extraOptions, bwrapArgOption{flag: arg, values: args[:n]})
+			args = args[n:]
 		}
 	}
 
@@ -352,9 +429,9 @@ func (c *Config) parseOptions(args []string, fileDir string) error {
 }
 
 func (c *Config) readArgsFile(path string) error {
-	absolute, err := filepath.Abs(path)
+	absolute, err := absolutePath(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("argument file %q: %w", path, err)
 	}
 	data, err := os.ReadFile(absolute)
 	if err != nil {
@@ -459,20 +536,15 @@ func privateRuntimeDirPath(sandboxID string) string {
 	return filepath.Join(runtimeRoot(), "bubble", sandboxID)
 }
 
-func preparePrivateRuntimeDir(sandboxID string) (string, error) {
+func preparePrivateRuntimeDir(sandboxDir string) error {
 	root := runtimeRoot()
 	if err := validateSecureRuntimeDir(root); err != nil {
-		return "", fmt.Errorf("invalid runtime root %q: %w", root, err)
+		return fmt.Errorf("invalid runtime root %q: %w", root, err)
 	}
-
-	sandboxDir := privateRuntimeDirPath(sandboxID)
 	if err := ensureSecureRuntimeDir(filepath.Dir(sandboxDir)); err != nil {
-		return "", err
+		return err
 	}
-	if err := ensureSecureRuntimeDir(sandboxDir); err != nil {
-		return "", err
-	}
-	return sandboxDir, nil
+	return ensureSecureRuntimeDir(sandboxDir)
 }
 
 func ensureSecureRuntimeDir(path string) error {
@@ -550,17 +622,6 @@ func shellJoin(args []string) string {
 	return strings.Join(quoted, " ")
 }
 
-func validatePath(path string) error {
-	resolved, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Stat(resolved); err != nil {
-		return err
-	}
-	return nil
-}
-
 type ExtraOption interface {
 	apply(args *[]string) error
 }
@@ -610,39 +671,57 @@ func (o bwrapArgOption) apply(args *[]string) error {
 	return nil
 }
 
+// mirrorHostPath returns the options that mount path at its absolute path, and
+// at each further symlink on the way to its target.
 func mirrorHostPath(path, flag string) ([]string, error) {
-	resolved, err := filepath.Abs(path)
+	resolved, err := absolutePath(path)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(resolved); err != nil {
-		return nil, err
+	args := []string{flag, resolved, resolved}
+	for links := 0; links < 40; links++ { // the kernel's limit
+		target, err := os.Readlink(resolved)
+		if err != nil {
+			break // not a symlink
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Dir(resolved) + "/" + target
+		}
+		if resolved, err = absolutePath(target); err != nil {
+			return nil, err
+		}
+		if info, err := os.Lstat(resolved); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+			break // the target, which the first mount shows
+		}
+		args = append(args, flag, resolved, resolved)
 	}
-
-	args := symlinkBindArgs(path, flag)
-	args = append(args, flag, resolved, resolved)
 	return args, nil
 }
 
-func symlinkBindArgs(path, bindFlag string) []string {
-	var args []string
-	for current := path; ; {
-		info, err := os.Lstat(current)
-		if err != nil || info.Mode()&os.ModeSymlink == 0 {
-			return args
-		}
+// bwrapValues returns how many of args the bwrap option name takes as values:
+// as many as Bubblewrap takes if bubble knows the option, or else the arguments
+// up to the next one that starts with -.
+func bwrapValues(name string, args []string) (n int, known bool) {
+	if option, ok := bwrapOptions[name]; ok {
+		return option.values, true
+	}
+	for n < len(args) && !strings.HasPrefix(args[n], "-") {
+		n++
+	}
+	return n, false
+}
 
-		args = append(args, bindFlag, current, current)
-
-		target, err := os.Readlink(current)
-		if err != nil {
-			return args
+// splitOptions yields each option in bwrap args with its values.
+func splitOptions(args []string) iter.Seq[[]string] {
+	return func(yield func([]string) bool) {
+		for len(args) > 0 {
+			n, _ := bwrapValues(args[0], args[1:])
+			n = min(1+n, len(args))
+			if !yield(args[:n]) {
+				return
+			}
+			args = args[n:]
 		}
-
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(current), target)
-		}
-		current = target
 	}
 }
 
@@ -666,10 +745,19 @@ func cwdBindArgs(cwd string, sandboxArgs []string) ([]string, error) {
 func symlinksVisible(args []string, path, realPath string) bool {
 	var dest string
 	var mirrored bool
-	for i := 0; i+2 < len(args); i++ {
-		switch args[i] {
-		case "--bind", "--ro-bind", "--dev-bind", "--bind-try", "--ro-bind-try", "--dev-bind-try":
-			src, dst := filepath.Clean(args[i+1]), filepath.Clean(args[i+2])
+	for option := range splitOptions(args) {
+		switch option[0] {
+		case "--bind", "--ro-bind", "--dev-bind", "--bind-try", "--ro-bind-try", "--dev-bind-try", "--bind-fd", "--ro-bind-fd":
+			if len(option) < 3 {
+				continue // missing values
+			}
+			src, dst := filepath.Clean(option[1]), filepath.Clean(option[2])
+			if strings.HasSuffix(option[0], "-fd") {
+				src = "" // unless the descriptor is a path
+				if fd, err := strconv.Atoi(option[1]); err == nil {
+					src, _ = descriptorPath(fd)
+				}
+			}
 			if dst == path || strings.HasPrefix(path, strings.TrimSuffix(dst, "/")+"/") {
 				dest, mirrored = dst, src == dst
 			}
@@ -680,4 +768,254 @@ func symlinksVisible(args []string, path, realPath string) bool {
 	}
 	realDest, err := filepath.EvalSymlinks(dest)
 	return err == nil && filepath.Join(realDest, strings.TrimPrefix(path, dest)) != realPath
+}
+
+// checkDenyWrite fails if a writable mount in args contains a --deny-write path
+// or a symlink on the way to it, which the sandbox could redirect, or lies
+// within the path. With pin, it passes --bind sources as descriptors, as bwrap
+// would otherwise resolve their paths again, which may have changed in between.
+// Without, it checks missing planned directories at the physical paths they
+// would have. Device and overlay sources, which bwrap only takes as paths, must
+// be held in place.
+func (c *Config) checkDenyWrite(args []string, planned sandboxDirs, pin bool) ([]string, []*os.File, error) {
+	var denied []string
+	for _, path := range c.deniedWrites {
+		resolved, links, err := physicalPath(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("--deny-write %s: %w", path, err)
+		}
+		denied = append(append(denied, resolved), links...)
+	}
+	if len(denied) == 0 {
+		return args, nil, nil
+	}
+	checked := make([]string, 0, len(args))
+	var pinned []*os.File
+	fail := func(err error) ([]string, []*os.File, error) {
+		for _, f := range pinned {
+			f.Close()
+		}
+		return nil, nil, err
+	}
+	overlap := func(path string) string {
+		for _, p := range denied {
+			if within(path, p) || within(p, path) {
+				return p
+			}
+		}
+		return ""
+	}
+	for tokens := range splitOptions(args) {
+		name := tokens[0]
+		option, ok := bwrapOptions[name]
+		if !ok {
+			return fail(fmt.Errorf("--deny-write cannot check the Bubblewrap option %s", name))
+		}
+		if len(tokens) < 1+option.values {
+			return fail(fmt.Errorf("%s is missing a value", name))
+		}
+		start := len(checked)
+		checked = append(checked, tokens...)
+		for j := range option.writable {
+			source := &checked[start+1+j]
+			path, f, err := writableSource(name, *source, pin)
+			if errors.Is(err, fs.ErrNotExist) && strings.HasSuffix(name, "-try") {
+				checked = checked[:start] // as bwrap would skip it, unless it appears unchecked
+				break
+			} else if errors.Is(err, fs.ErrNotExist) && !pin && planned.has(*source) {
+				path, _, err = physicalPath(*source)
+			}
+			if err != nil {
+				return fail(fmt.Errorf("%s %s: %w", name, *source, err))
+			}
+			if f != nil {
+				pinned = append(pinned, f)
+			}
+			if p := overlap(path); p != "" {
+				return fail(fmt.Errorf("%s %s would let the sandbox write %s (--deny-write)", name, *source, p))
+			}
+			if name == "--dev-bind" || name == "--dev-bind-try" || name == "--overlay" {
+				if err := heldInPlace(path); err != nil {
+					return fail(fmt.Errorf("%s %s: %w (--deny-write)", name, *source, err))
+				}
+			}
+			if f != nil {
+				checked[start], *source = "--bind-fd", strconv.Itoa(int(f.Fd()))
+			} else if name != "--bind-fd" {
+				*source = path
+			}
+		}
+		if name == "--dev" {
+			devices, err := devices()
+			if err != nil {
+				return fail(fmt.Errorf("--dev %s: %w", checked[start+1], err))
+			}
+			for _, device := range devices {
+				if p := overlap(device); p != "" {
+					return fail(fmt.Errorf("--dev %s binds %s, which would let the sandbox write %s (--deny-write)", checked[start+1], device, p))
+				}
+			}
+		}
+	}
+	return checked, pinned, nil
+}
+
+// heldInPlace fails if a process of the user's could replace path, by changing a
+// directory above it, which the user can write or, as its owner, make writable.
+func heldInPlace(path string) error {
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		var st syscall.Stat_t
+		if err := syscall.Stat(dir, &st); err != nil {
+			return err
+		}
+		if int(st.Uid) == os.Getuid() || syscall.Access(dir, wOK) == nil {
+			return fmt.Errorf("a process of yours could replace it in %s before Bubblewrap mounts it", dir)
+		}
+		if dir == "/" {
+			return nil
+		}
+	}
+}
+
+// devices returns the physical paths of the host devices that bwrap's --dev
+// binds writable, including the terminal on standard output, which it inherits.
+func devices() ([]string, error) {
+	var paths []string
+	for _, device := range devNodes {
+		path, _, err := writableSource("--dev", device, false)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // bwrap fails to bind it
+		} else if err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	var termios syscall.Termios
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, 1, syscall.TCGETS, uintptr(unsafe.Pointer(&termios))); errno == 0 {
+		path, err := descriptorPath(1) // like ttyname
+		if err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	return paths, nil
+}
+
+// writableSource returns the physical path of a writable mount's source. With
+// pin, it also returns a --bind or --bind-try source opened as a descriptor that
+// child processes inherit, which the caller closes.
+func writableSource(option, source string, pin bool) (string, *os.File, error) {
+	if option == "--bind-fd" {
+		fd, err := strconv.Atoi(source) // bwrap reads what Atoi accepts as the same number
+		if err != nil || fd < 0 {
+			return "", nil, errors.New("not a descriptor number")
+		}
+		path, err := descriptorPath(fd)
+		return path, nil, err
+	}
+	// bwrap inherits a pinned descriptor at its number, whereas cmd.ExtraFiles
+	// would move it over descriptors that bubble inherited
+	pin = pin && (option == "--bind" || option == "--bind-try")
+	flags := oPath | syscall.O_CLOEXEC
+	if pin {
+		flags = oPath
+	}
+	// Like bwrap, resolve the path's components in order, from the working directory
+	fd, err := syscall.Open(source, flags, 0)
+	if err != nil {
+		return "", nil, err
+	}
+	path, err := descriptorPath(fd)
+	if err != nil || !pin {
+		syscall.Close(fd)
+		return path, nil, err
+	}
+	return path, os.NewFile(uintptr(fd), source), nil
+}
+
+// descriptorPath returns the path that the kernel reports for fd, which bwrap
+// resolves when mounting it.
+func descriptorPath(fd int) (string, error) {
+	path, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
+	if err == nil && !filepath.IsAbs(path) {
+		err = fmt.Errorf("descriptor %d is %s, not a path", fd, path)
+	}
+	return path, err
+}
+
+// absolutePath returns an existing path from the working directory without .
+// and .., like filepath.Abs, but applies a .. after resolving the symlinks
+// before it, like the kernel.
+func absolutePath(path string) (string, error) {
+	if _, err := os.Stat(path); err != nil { // first, as resolving drops what precedes a ..
+		return "", err
+	}
+	i := strings.LastIndex("/"+path+"/", "/../")
+	if i < 0 {
+		return filepath.Abs(path)
+	}
+	dir, _, err := physicalPath(path[:i+2])
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, path[i+2:]), nil
+}
+
+// physicalPath resolves the symlinks of path in order, like the kernel, so that
+// a .. after a symlink leaves its target, and also returns the physical paths of
+// these symlinks. It keeps missing components, for --deny-write paths and
+// planned directories, but fails for a dangling symlink, whose target could
+// appear anywhere.
+func physicalPath(path string) (resolved string, links []string, err error) {
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", nil, err
+		}
+		path = wd + "/" + path
+	}
+	resolved = "/"
+	for path != "" {
+		var name string
+		name, path, _ = strings.Cut(path, "/")
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, name)
+		info, err := os.Lstat(next)
+		if errors.Is(err, fs.ErrNotExist) || err == nil && info.Mode()&fs.ModeSymlink == 0 {
+			resolved = next
+			continue
+		} else if err != nil {
+			return "", nil, err
+		}
+		if _, err := os.Stat(next); errors.Is(err, fs.ErrNotExist) {
+			return "", nil, fmt.Errorf("%s is a dangling symlink", next)
+		} else if err != nil {
+			return "", nil, err
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", nil, err
+		}
+		if links = append(links, next); len(links) > 255 {
+			return "", nil, fmt.Errorf("%s: too many levels of symbolic links", next)
+		}
+		if filepath.IsAbs(target) {
+			resolved = "/"
+		}
+		path = target + "/" + path
+	}
+	return resolved, links, nil
+}
+
+// within reports whether path is dir or inside it, or whether they cannot be
+// compared.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err != nil || rel != ".." && !strings.HasPrefix(rel, "../")
 }

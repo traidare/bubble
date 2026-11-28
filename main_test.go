@@ -6,7 +6,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -39,6 +42,9 @@ func TestArgumentFiles(t *testing.T) {
 	want := []string{"--ro-bind", data, data, "--dev-bind", "/dev/null", "/dev/null", "--bind", data, data}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+	if err := (&Config{}).parseArgs([]string{"--args-file", file + "/../options.json", "--", "app"}); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("read an argument file through a file: %v", err)
 	}
 }
 
@@ -74,7 +80,7 @@ func TestRemovedMountFails(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.bwrapArgs(); err == nil || !strings.Contains(err.Error(), path) {
+	if _, _, err := c.bwrapArgs(); err == nil || !strings.Contains(err.Error(), path) {
 		t.Fatalf("expected mount failure, got %v", err)
 	}
 }
@@ -85,7 +91,7 @@ func TestDryRunDoesNotCreateDirectories(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_RUNTIME_DIR", runtime)
 	c := &Config{command: []string{"true"}, sandboxID: "dry", dryRun: true, isolatedHome: true, privateRuntimeDir: true}
-	if _, err := c.bwrapArgs(); err != nil {
+	if _, _, err := c.bwrapArgs(); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{home, runtime} {
@@ -211,6 +217,12 @@ func TestCwdBindArgs_WithMounts(t *testing.T) {
 	if err := os.Symlink(realDir, link); err != nil {
 		t.Fatal(err)
 	}
+	srcFile, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcFile.Close()
+	srcFd := strconv.Itoa(int(srcFile.Fd()))
 
 	tests := []struct {
 		name        string
@@ -221,7 +233,11 @@ func TestCwdBindArgs_WithMounts(t *testing.T) {
 		{"symlink in mounted dir", memories, []string{"--ro-bind", src, src}, false},
 		{"below symlink in mounted dir", filepath.Join(memories, "sub"), []string{"--ro-bind", src, src}, false},
 		{"symlink in mounted root", memories, []string{"--ro-bind", "/", "/"}, false},
+		{"bind option as a value", memories, []string{"--ro-bind", src, src, "--setenv", "A", "--bind", "--chdir", memories}, false},
 		{"mount from other path", memories, []string{"--bind", base, src}, true},
+		{"symlink in mounted descriptor", memories, []string{"--ro-bind-fd", srcFd, src}, false},
+		{"descriptor mounted at other path", memories, []string{"--bind-fd", srcFd, base}, true},
+		{"invalid descriptor", memories, []string{"--ro-bind-fd", "-1", src}, true},
 		{"mounted symlink", link, []string{"--ro-bind", link, link}, true},
 		{"below mounted symlink", filepath.Join(link, "sub"), []string{"--ro-bind", link, link}, true},
 	}
@@ -246,33 +262,6 @@ func TestCwdBindArgs_WithMounts(t *testing.T) {
 				t.Errorf("cwdBindArgs(%q)\n got: %v\nwant: %v", tt.cwd, got, want)
 			}
 		})
-	}
-}
-
-func TestSymlinkBindArgs(t *testing.T) {
-	// Create a symlink: base/link -> base/target
-	base := t.TempDir()
-	target := filepath.Join(base, "target")
-	if err := os.Mkdir(target, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(base, "link")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-
-	got := symlinkBindArgs(link, "--ro-bind")
-	want := []string{"--ro-bind", link, link}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("symlinkBindArgs(%q, --ro-bind)\n got: %v\nwant: %v", link, got, want)
-	}
-}
-
-func TestSymlinkBindArgs_NotASymlink(t *testing.T) {
-	dir := t.TempDir()
-	got := symlinkBindArgs(dir, "--ro-bind")
-	if len(got) != 0 {
-		t.Errorf("symlinkBindArgs on real dir should return nil, got: %v", got)
 	}
 }
 
@@ -377,6 +366,26 @@ func TestParseArgsRejectsMissingValues(t *testing.T) {
 	}
 }
 
+func TestParseArgsBwrapOptionValues(t *testing.T) {
+	var config Config
+	if err := config.parseArgs([]string{"--setenv", "A", "--deny-write", "--chmod", "0700", "", "--unknown", "x", "y", "-H", "--", "app"}); err != nil {
+		t.Fatal(err)
+	}
+	want := []ExtraOption{
+		bwrapArgOption{"--setenv", []string{"A", "--deny-write"}},
+		bwrapArgOption{"--chmod", []string{"0700", ""}},
+		bwrapArgOption{"--unknown", []string{"x", "y"}},
+	}
+	if !reflect.DeepEqual(config.extraOptions, want) || config.deniedWrites != nil || !config.isolatedHome {
+		t.Errorf("parsed %+v", config)
+	}
+	for _, args := range [][]string{{"--setenv", "A"}, {"--setenv", "A", "--", "app"}} {
+		if err := (&Config{}).parseArgs(args); err == nil || !strings.Contains(err.Error(), "--setenv is missing a value") {
+			t.Errorf("parseArgs(%q): %v", args, err)
+		}
+	}
+}
+
 func TestValidateSandboxID(t *testing.T) {
 	for _, id := range []string{"tools", "codex-2", "dev.test", "A_1"} {
 		if err := validateSandboxID(id); err != nil {
@@ -469,14 +478,12 @@ func TestPreparePrivateRuntimeDir(t *testing.T) {
 	}
 	t.Setenv("XDG_RUNTIME_DIR", root)
 
-	got, err := preparePrivateRuntimeDir("tools")
-	if err != nil {
-		t.Fatalf("preparePrivateRuntimeDir returned error: %v", err)
-	}
-
 	want := filepath.Join(root, "bubble", "tools")
-	if got != want {
-		t.Errorf("preparePrivateRuntimeDir() = %q, want %q", got, want)
+	if got := privateRuntimeDirPath("tools"); got != want {
+		t.Errorf("privateRuntimeDirPath() = %q, want %q", got, want)
+	}
+	if err := preparePrivateRuntimeDir(want); err != nil {
+		t.Fatalf("preparePrivateRuntimeDir returned error: %v", err)
 	}
 	for _, path := range []string{filepath.Join(root, "bubble"), want} {
 		info, err := os.Stat(path)
@@ -488,12 +495,8 @@ func TestPreparePrivateRuntimeDir(t *testing.T) {
 		}
 	}
 
-	again, err := preparePrivateRuntimeDir("tools")
-	if err != nil {
+	if err := preparePrivateRuntimeDir(want); err != nil {
 		t.Fatalf("second preparePrivateRuntimeDir returned error: %v", err)
-	}
-	if again != got {
-		t.Errorf("runtime path changed: %q != %q", again, got)
 	}
 }
 
@@ -505,7 +508,7 @@ func TestPreparePrivateRuntimeDirRejectsUnsafePaths(t *testing.T) {
 		}
 		t.Setenv("XDG_RUNTIME_DIR", root)
 
-		if _, err := preparePrivateRuntimeDir("tools"); err == nil {
+		if err := preparePrivateRuntimeDir(privateRuntimeDirPath("tools")); err == nil {
 			t.Fatal("preparePrivateRuntimeDir should reject an insecure root")
 		}
 	})
@@ -528,45 +531,51 @@ func TestPreparePrivateRuntimeDirRejectsUnsafePaths(t *testing.T) {
 		}
 		t.Setenv("XDG_RUNTIME_DIR", root)
 
-		if _, err := preparePrivateRuntimeDir("tools"); err == nil {
+		if err := preparePrivateRuntimeDir(privateRuntimeDirPath("tools")); err == nil {
 			t.Fatal("preparePrivateRuntimeDir should reject a symlink")
 		}
 	})
 }
 
 func TestMirrorHostPath(t *testing.T) {
+	// link -> target, chain -> link, d -> x/y, x/y/rel -> ../next, x/next -> target, next -> file
 	base := t.TempDir()
 	target := filepath.Join(base, "target")
-	if err := os.Mkdir(target, 0o755); err != nil {
+	if err := errors.Join(os.Mkdir(target, 0o755), os.WriteFile(filepath.Join(base, "file"), nil, 0o600), os.MkdirAll(filepath.Join(base, "x", "y"), 0o755),
+		os.Symlink(target, filepath.Join(base, "link")), os.Symlink("link", filepath.Join(base, "chain")), os.Symlink("x/y", filepath.Join(base, "d")),
+		os.Symlink("../next", filepath.Join(base, "x", "y", "rel")), os.Symlink(target, filepath.Join(base, "x", "next")), os.Symlink("file", filepath.Join(base, "next"))); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(base, "link")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := mirrorHostPath(link, "--ro-bind")
-	if err != nil {
-		t.Fatalf("mirrorHostPath(%q) returned error: %v", link, err)
-	}
-
-	// symlinkBindArgs binds the symlink, then mirrorHostPath appends the Abs path
-	// (Abs does not resolve symlinks, so the second entry is the same path).
-	want := []string{"--ro-bind", link, link, "--ro-bind", link, link}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("mirrorHostPath(%q)\n got: %v\nwant: %v", link, got, want)
-	}
-}
-
-func TestValidatePath(t *testing.T) {
-	dir := t.TempDir()
-
-	if err := validatePath(dir); err != nil {
-		t.Errorf("validatePath(%q) should succeed, got: %v", dir, err)
-	}
-
-	if err := validatePath("/nonexistent/path"); err == nil {
-		t.Error("validatePath on nonexistent path should return error")
+	t.Chdir(base)
+	for _, tc := range []struct {
+		name, path string
+		want       []string // mounted paths
+		wantErr    string
+	}{
+		{"directory", target, []string{target}, ""},
+		{"symlink", filepath.Join(base, "link"), []string{filepath.Join(base, "link")}, ""},
+		{"relative symlink", "link", []string{filepath.Join(base, "link")}, ""},
+		{"symlink chain", "chain", []string{filepath.Join(base, "chain"), filepath.Join(base, "link")}, ""},
+		{"relative symlink in a symlinked directory", "d/rel", []string{filepath.Join(base, "d", "rel"), filepath.Join(base, "x", "next")}, ""},
+		{".. after a file", "file/../target", nil, "not a directory"},
+		{".. after a missing directory", "missing/../target", nil, "no such file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := mirrorHostPath(tc.path, "--ro-bind")
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("mirrorHostPath(%q) = %q, %v; want error %q", tc.path, got, err, tc.wantErr)
+				}
+				return
+			}
+			var want []string
+			for _, path := range tc.want {
+				want = append(want, "--ro-bind", path, path)
+			}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("mirrorHostPath(%q) = %q, %v; want %q", tc.path, got, err, want)
+			}
+		})
 	}
 }
 
@@ -580,7 +589,7 @@ func TestBwrapArgsHostPID(t *testing.T) {
 		shareCwd: false,
 	}
 
-	args, err := config.bwrapArgs()
+	args, _, err := config.bwrapArgs()
 	if err != nil {
 		t.Fatalf("bwrapArgs returned error: %v", err)
 	}
@@ -636,7 +645,7 @@ func TestBwrapArgsPrivateRuntimeIsAuthoritative(t *testing.T) {
 		},
 	}
 
-	args, err := config.bwrapArgs()
+	args, _, err := config.bwrapArgs()
 	if err != nil {
 		t.Fatalf("bwrapArgs returned error: %v", err)
 	}
@@ -658,6 +667,209 @@ func TestBwrapArgsPrivateRuntimeIsAuthoritative(t *testing.T) {
 	}
 	if !strings.Contains(joined, "--setenv XDG_RUNTIME_DIR /tmp/override") {
 		t.Error("bwrapArgs should preserve the user-provided argument before overriding it")
+	}
+}
+
+func TestBwrapArgsDenyWrite(t *testing.T) {
+	base := t.TempDir()
+	store, other := filepath.Join(base, "config", "llm"), filepath.Join(base, "other")
+	if err := errors.Join(os.MkdirAll(store, 0o700), os.Mkdir(filepath.Join(store, "sub"), 0o700), os.Mkdir(filepath.Join(base, "sub"), 0o700), os.Mkdir(other, 0o700), os.Mkdir(filepath.Join(base, "runtime"), 0o700),
+		os.Symlink(store, filepath.Join(other, "store")), os.Symlink("other", filepath.Join(base, "link")), os.Symlink("config/llm/sub", filepath.Join(base, "deep")),
+		os.Symlink("missing", filepath.Join(base, "dangling"))); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", filepath.Join(base, "home"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "runtime"))
+	t.Chdir(base)
+	dir, err := os.Open(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	fd := strconv.Itoa(int(dir.Fd()))
+	refused := "would let the sandbox write"
+	for _, tc := range []struct {
+		name   string
+		denied string
+		flags  []string
+		err    string   // in the error
+		want   []string // in the arguments, with descriptors as their paths
+	}{
+		{"read-only ancestor", store, []string{"-r", base}, "", nil},
+		{"writable sibling at its physical path", store, []string{"-w", "link"}, "", []string{"--bind", other, filepath.Join(base, "link")}},
+		{"writable ancestor", store, []string{"-w", base}, refused, nil},
+		{"writable ancestor of a missing path", filepath.Join(store, "missing", "file"), []string{"-w", store}, refused, nil},
+		{"dangling symlink", filepath.Join(base, "dangling", "file"), []string{"-w", other}, "dangling symlink", nil},
+		{"writable path", store, []string{"-w", store}, refused, nil},
+		{"through a symlink", store, []string{"-w", filepath.Join(other, "store")}, refused, nil},
+		{"inside the path", filepath.Join(other, "store"), []string{"-w", filepath.Join(store, "sub")}, refused, nil},
+		{"symlink on the way", filepath.Join(other, "store"), []string{"-w", other}, refused + " " + filepath.Join(other, "store"), nil},
+		{"symlink further on the way", "link/store/sub", []string{"-w", other}, refused + " " + filepath.Join(other, "store"), nil},
+		{".. after a symlink", base + "/deep/../file", []string{"-w", store}, refused, nil},
+		{"writable path with .. after a symlink", "deep/../sub", []string{"-w", "deep/../sub"}, refused, nil},
+		{"mount with .. after a symlink", other, []string{"-r", "deep/../sub"}, "", []string{"--ro-bind", filepath.Join(store, "sub"), filepath.Join(store, "sub")}},
+		{"device", store, []string{"--device", filepath.Join(base, "config")}, refused, nil},
+		{"relative bwrap device", store, []string{"--dev-bind", "config", "/x"}, refused, nil},
+		{"bwrap device that could be replaced", store, []string{"--dev-bind", "link", "/x"}, "--dev-bind link: a process of yours could replace it in " + base, nil},
+		{"bwrap overlay that could be replaced", store, []string{"--overlay", other, other, "/x"}, "could replace it in " + base, nil},
+		{"bwrap device with .. after a symlink", store, []string{"--dev-bind-try", "deep/../sub", "/x"}, refused, nil},
+		{"bwrap bind", store, []string{"--bind-try", base, "/x"}, refused, nil},
+		{"relative bwrap bind", store, []string{"--bind", "config", "/x"}, refused, nil},
+		{"missing bwrap bind", store, []string{"--bind-try", "missing", "/x", "--dev-bind-try", "missing", "/y"}, "", nil},
+		{"missing required bwrap bind", store, []string{"--bind", "missing", "/x"}, "no such file", nil},
+		{"missing required bwrap bind in a dry run", store, []string{"--dry-run", "--bind", "missing", "/x"}, "no such file", nil},
+		{"bwrap overlay", store, []string{"--overlay", base, other, "/x"}, refused, nil},
+		{"bwrap descriptor", store, []string{"--bind-fd", fd, "/x"}, "--bind-fd " + fd + " " + refused, nil},
+		{"descriptor with a leading zero", store, []string{"--bind-fd", "0" + fd, "/x"}, "--bind-fd 0" + fd + " " + refused, nil},
+		{"not a descriptor", store, []string{"--bind-fd", "x", "/x"}, "not a descriptor number", nil},
+		{"closed descriptor", store, []string{"--bind-fd", "999", "/x"}, "no such file", nil},
+		{"value of another option", store, []string{"--setenv", "--bind", base}, "", nil},
+		{"unknown option", store, []string{"--unknown"}, "cannot check the Bubblewrap option --unknown", nil},
+		{"options from a descriptor", store, []string{"--args", "0"}, "cannot check the Bubblewrap option --args", nil},
+		{"fail-open mounts", store, []string{"--not-a-security-boundary"}, "cannot check the Bubblewrap option --not-a-security-boundary", nil},
+		{"default devices", "/dev/null", nil, "--dev /dev binds /dev/null, which " + refused, nil},
+		{"isolated home", filepath.Join(base, "home"), []string{"-H"}, refused, nil},
+		{"private runtime", filepath.Join(base, "runtime"), []string{"-R"}, refused, nil},
+		{"planned isolated home", filepath.Join(base, "home"), []string{"--dry-run", "-H"}, refused, nil},
+		{"planned private runtime", filepath.Join(base, "runtime", "bubble"), []string{"--dry-run", "-R"}, refused, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var config Config // without the shared cwd
+			if err := config.parseArgs(slices.Concat([]string{"--deny-write", tc.denied}, tc.flags, []string{"--", "true"})); err != nil {
+				t.Fatal(err)
+			}
+			args, pinned, err := config.bwrapArgs()
+			for _, f := range pinned {
+				defer f.Close()
+			}
+			if err == nil && tc.err != "" || err != nil && (tc.err == "" || !strings.Contains(err.Error(), tc.err)) {
+				t.Fatalf("error %v, want %q", err, tc.err)
+			}
+			var mounts []string // as bwrap would mount them
+			for i := 0; i < len(args); i += 1 + bwrapOptions[args[i]].values {
+				option := slices.Clone(args[i : i+1+bwrapOptions[args[i]].values])
+				switch option[0] {
+				case "--bind", "--bind-try":
+					t.Errorf("unpinned %q", option)
+				case "--bind-fd":
+					if option[1] == fd {
+						break
+					}
+					n, _ := strconv.Atoi(option[1])
+					if !slices.ContainsFunc(pinned, func(f *os.File) bool { return int(f.Fd()) == n }) {
+						t.Errorf("descriptor %s not passed", option[1])
+					}
+					path, err := descriptorPath(n)
+					if err != nil {
+						t.Fatal(err)
+					}
+					option[0], option[1] = "--bind", path
+				}
+				mounts = append(mounts, option...)
+			}
+			if slices.Contains(mounts, "missing") {
+				t.Errorf("kept a missing source: %q", mounts)
+			}
+			if !strings.Contains(shellJoin(mounts)+" ", shellJoin(tc.want)+" ") {
+				t.Errorf("missing %q in %q", tc.want, mounts)
+			}
+		})
+	}
+	for _, flags := range [][]string{{"--unknown"}, {"--args", "0"}, {"--not-a-security-boundary"}} {
+		var config Config
+		if err := config.parseArgs(slices.Concat(flags, []string{"--", "true"})); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := config.bwrapArgs(); err != nil {
+			t.Errorf("%q without --deny-write: %v", flags, err)
+		}
+	}
+	for _, dir := range []string{filepath.Join(base, "home"), filepath.Join(base, "runtime", "bubble")} {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a refused run created %s: %v", dir, err)
+		}
+	}
+	home := Config{command: []string{"true"}, isolatedHome: true, deniedWrites: []string{store}}
+	if _, pinned, err := home.bwrapArgs(); err != nil || len(pinned) != 1 {
+		t.Errorf("isolated home elsewhere: %v, %v", pinned, err)
+	} else {
+		pinned[0].Close()
+	}
+	cwd := Config{shareCwd: true, deniedWrites: []string{store}}
+	if _, _, err := cwd.bwrapArgs(); err == nil || !strings.Contains(err.Error(), refused) {
+		t.Errorf("shared cwd containing the denied path: %v", err)
+	}
+	dryRun := Config{dryRun: true, deniedWrites: []string{store}, extraOptions: []ExtraOption{pathRWOption{"link"}}}
+	if args, pinned, err := dryRun.bwrapArgs(); err != nil || pinned != nil || !strings.Contains(shellJoin(args), shellJoin([]string{"--bind", other, filepath.Join(base, "link")})) {
+		t.Errorf("dry run: %q, %v, %v; want the physical path and no descriptors", args, pinned, err)
+	}
+}
+
+func TestHeldInPlace(t *testing.T) {
+	dir := t.TempDir()
+	if err := heldInPlace(filepath.Join(dir, "device")); err == nil || !strings.Contains(err.Error(), "could replace it in "+dir) {
+		t.Errorf("a path in your directory: %v", err)
+	}
+	var root syscall.Stat_t
+	if err := syscall.Stat("/", &root); err != nil || int(root.Uid) == os.Getuid() {
+		t.Skip("/ is yours, as in some sandboxes")
+	}
+	c := Config{deniedWrites: []string{dir}, extraOptions: []ExtraOption{pathDeviceOption{"/dev/null"}}}
+	if args, _, err := c.bwrapArgs(); err != nil || !strings.Contains(shellJoin(args), "--dev-bind /dev/null /dev/null") {
+		t.Errorf("a host device: %q, %v", args, err)
+	}
+}
+
+func TestDenyWriteArgumentFile(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "options.json")
+	if err := os.WriteFile(file, []byte(`["--deny-write", "missing/store", "--deny-write", "link/../store", "--deny-write", "/abs"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &Config{}
+	if err := c.parseArgs([]string{"--args-file", file, "--deny-write", "relative", "--", "true"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{filepath.Join(root, "missing", "store"), root + "/link/../store", "/abs", "relative"}; !reflect.DeepEqual(c.deniedWrites, want) {
+		t.Errorf("denied writes %q, want %q", c.deniedWrites, want)
+	}
+}
+
+func TestRunPassesCheckedDescriptors(t *testing.T) {
+	// Substitute bwrap to check that it inherits the descriptor of each --bind-fd.
+	dir, data := t.TempDir(), t.TempDir()
+	script := "#!/bin/sh\nwhile [ \"$1\" != -- ]; do\n" +
+		"  if [ \"$1\" = --bind-fd ]; then test \"$(readlink /proc/self/fd/$2)\" = \"$DATA\" || exit 3; found=1; fi\n" +
+		"  shift\ndone\ntest -n \"$found\" || exit 4\n"
+	if err := os.WriteFile(filepath.Join(dir, "bwrap"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("DATA", data)
+	c := &Config{}
+	if err := c.parseArgs([]string{"--deny-write", filepath.Join(t.TempDir(), "store"), "-w", data, "--", "true"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Run(); err != nil {
+		t.Fatalf("descriptors not passed: %v", err)
+	}
+}
+
+func TestWithin(t *testing.T) {
+	for _, tc := range []struct {
+		path, dir string
+		want      bool
+	}{
+		{"/a", "/a", true},
+		{"/a/b", "/a", true},
+		{"/ab", "/a", false},
+		{"/a", "/a/b", false},
+		{"/a/..b", "/a", true},
+		{"a", "/a", true}, // cannot be compared
+	} {
+		if got := within(tc.path, tc.dir); got != tc.want {
+			t.Errorf("within(%q, %q) = %v, want %v", tc.path, tc.dir, got, tc.want)
+		}
 	}
 }
 
