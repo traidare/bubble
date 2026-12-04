@@ -1,22 +1,29 @@
 {
   bubblewrap,
   buildGoApplication,
+  dtach,
   go,
+  installShellFiles,
   lib,
-  makeWrapper,
+  nftables,
+  passt,
+  tmux,
   ...
 }:
 buildGoApplication {
   pname = "bubble";
-  version = "unstable-2025-11-04";
+  version = "unstable-2026-12-03";
   meta.mainProgram = "bubble";
 
   inherit go;
   modules = ./gomod2nix.toml;
   src = ./.;
 
-  nativeBuildInputs = [makeWrapper];
+  ldflags = ["-X main.toolPath=${lib.makeBinPath [bubblewrap dtach nftables passt tmux]}"];
+
+  nativeBuildInputs = [installShellFiles];
+
   postInstall = ''
-    wrapProgram "$out/bin/bubble" --prefix PATH : ${lib.makeBinPath [bubblewrap]}
+    installShellCompletion --cmd bubble --fish completions/bubble.fish
   '';
 }
